@@ -58,7 +58,7 @@ AD_ADMIN_PASSWORD=un-secret-long-et-aleatoire
 - Si `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`, prioritaire) est fourni, il est haché en Argon2id et stocké dans `data/config.json` (jamais en clair).
 - Sans secret fourni, un **mot de passe aléatoire** est généré au premier démarrage, affiché une seule fois dans les journaux et écrit dans `data/initial-admin-password.txt` (permissions `600`). Il est supprimé dès que le mot de passe est changé dans *Réglages → Serveur & accès*.
 - Un ancien `config.json` contenant encore le mot de passe par défaut `adminadmin` est automatiquement migré : le secret d'environnement est utilisé s'il est fourni, sinon un mot de passe aléatoire remplace `adminadmin`.
-- Une fois un mot de passe personnalisé défini (interface ou `.env` initial), la configuration fait foi : modifier `.env` ne l'écrase pas. Pour changer le mot de passe, utilisez *Réglages → Serveur & accès*.
+- Si `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` est défini, il est **appliqué à chaque démarrage** (source de vérité) : modifiez `.env` puis redémarrez pour changer les identifiants. Sans variable d'environnement, le mot de passe défini dans l'interface (*Réglages → Serveur & accès*) est conservé.
 
 Par défaut :
 
@@ -76,8 +76,8 @@ Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllD
 | Variable | Défaut | Description |
 |---|---|---|
 | `AD_DATA_DIR` | `./data` | Dossier contenant `config.json` et `torrents.json`. |
-| `AD_ADMIN_USERNAME` | `admin` | Identifiant administrateur initial (utilisé seulement si aucun mot de passe n'existe ou lors de la rotation d'un ancien `adminadmin`). |
-| `AD_ADMIN_PASSWORD` | *(aucun)* | Mot de passe administrateur initial. Sans lui, un mot de passe aléatoire est généré au premier démarrage. |
+| `AD_ADMIN_USERNAME` | `admin` | Identifiant administrateur appliqué à chaque démarrage s'il est défini (sinon celui de la config est conservé). |
+| `AD_ADMIN_PASSWORD` | *(aucun)* | Mot de passe administrateur appliqué à chaque démarrage s'il est défini (prioritaire sur un mot de passe modifié dans l'interface). Sans lui, mot de passe aléatoire généré au premier démarrage. |
 | `AD_ADMIN_PASSWORD_FILE` | *(aucun)* | Chemin d'un fichier contenant le mot de passe (Docker secret). Prioritaire sur `AD_ADMIN_PASSWORD`. |
 | `AD_API_BASE` | `https://api.alldebrid.com` | URL de base de l'API AllDebrid (utile pour un proxy ou des tests). |
 | `AD_LISTEN_ADDR` | valeur de `listen_addr` | Surcharge l'adresse d'écoute (non persistée). Défaut du fichier : `127.0.0.1`. L'image Docker positionne `0.0.0.0`. |
@@ -216,7 +216,7 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 
 - **Aucun compte par défaut** : pas de `admin / adminadmin` embarqué. Les identifiants initiaux viennent de `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` (`.env` ou Docker secret), sinon un mot de passe aléatoire est généré au premier démarrage (affiché une fois, fichier `data/initial-admin-password.txt` en `600`, supprimé au changement). Un ancien `adminadmin` est automatiquement remplacé.
 - **Écoute locale par défaut** : le serveur écoute sur `127.0.0.1:3000` et n'est donc pas exposé au réseau sans action explicite (`listen_addr` dans les réglages ou `AD_LISTEN_ADDR=0.0.0.0`). L'image Docker utilise `0.0.0.0` pour que le port publié fonctionne ; ne publiez ce port que sur un réseau de confiance ou derrière un reverse proxy.
-- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` n'est utilisé qu'à l'initialisation/rotation et n'est jamais écrit en clair dans `config.json` ; protégez `.env` (`chmod 600`) et ne le commitez pas.
+- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` est appliqué à chaque démarrage et n'est jamais écrit en clair dans `config.json` (seul son hash Argon2id l'est) ; protégez `.env` (`chmod 600`) et ne le commitez pas.
 - **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax`, `Secure` automatiquement lorsque `X-Forwarded-Proto: https` est fourni par un reverse proxy. L'API qBittorrent accepte aussi HTTP Basic.
 - **Anti-bruteforce** : après 5 échecs de connexion, verrouillage progressif (60 s, puis 120 s, 240 s, 480 s, plafonné à 15 min) par couple IP + identifiant.
 - **CSRF** : les requêtes mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) avec un en-tête `Origin`, `Referer` ou `Sec-Fetch-Site` non même-origine sont refusées (les clients sans navigateur comme Sonarr/Radarr ne sont pas impactés).

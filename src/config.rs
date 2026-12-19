@@ -74,22 +74,26 @@ pub struct AdminBootstrap {
 
 /// Initialise les identifiants administrateur au démarrage.
 ///
-/// - Si aucun mot de passe n'est configuré, ou si le config contient encore
-///   l'ancien mot de passe par défaut `adminadmin` :
-///   - utilise `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` s'il est fourni,
-///   - sinon génère un mot de passe aléatoire (retourné une seule fois).
-/// - Si un mot de passe personnalisé existe déjà, la configuration fait foi
-///   (les variables d'environnement ne l'écrasent pas).
+/// - `AD_ADMIN_USERNAME` / `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` sont
+///   la source de vérité à chaque démarrage : s'ils sont fournis, ils sont
+///   appliqués (et le hash du mot de passe mis à jour s'il diffère).
+/// - Sans mot de passe d'environnement : si aucun mot de passe n'existe, ou si
+///   la config contient encore l'ancien `adminadmin`, un mot de passe aléatoire
+///   est généré (retourné une seule fois) ; sinon le mot de passe personnalisé
+///   de la configuration (défini via l'interface) est conservé.
 pub fn bootstrap_admin_credentials(
     config: &mut Config,
     username_env: Option<&str>,
     password_env: Option<&str>,
     password_file_env: Option<&str>,
 ) -> Result<AdminBootstrap, String> {
-    let env_username = username_env
+    let mut env_username = username_env
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if env_username.is_none() && config.web_username.trim().is_empty() {
+        env_username = Some("admin".to_string());
+    }
     let mut env_password = password_env.filter(|s| !s.is_empty()).map(str::to_string);
     if let Some(path) = password_file_env.map(str::trim).filter(|s| !s.is_empty()) {
         let content = fs::read_to_string(path)
@@ -103,40 +107,55 @@ pub fn bootstrap_admin_credentials(
 
     let had_password = config.has_web_password();
     let insecure_default = had_password && config.verify_web_password("adminadmin");
-    if !had_password || insecure_default {
-        let username = env_username.unwrap_or_else(|| {
-            if config.web_username.trim().is_empty() {
-                "admin".to_string()
-            } else {
-                config.web_username.clone()
-            }
-        });
+    let mut changed = false;
+    let mut used_env = false;
+
+    if let Some(username) = env_username
+        && config.web_username != username
+    {
         config.web_username = username;
-        if let Some(pw) = env_password {
+        changed = true;
+        used_env = true;
+    }
+
+    if let Some(pw) = env_password {
+        if !config.verify_web_password(&pw) {
             config
                 .set_web_password(&pw)
                 .map_err(|e| format!("Hachage du mot de passe impossible : {e}"))?;
-            Ok(AdminBootstrap {
-                changed: true,
-                generated_password: None,
-                used_env: true,
-                rotated_insecure_default: insecure_default,
-            })
-        } else {
-            let generated = generate_random_password();
-            config
-                .set_web_password(&generated)
-                .map_err(|e| format!("Hachage du mot de passe impossible : {e}"))?;
-            Ok(AdminBootstrap {
-                changed: true,
-                generated_password: Some(generated),
-                used_env: false,
-                rotated_insecure_default: insecure_default,
-            })
+            changed = true;
+            used_env = true;
         }
-    } else {
-        Ok(AdminBootstrap::default())
+        return Ok(AdminBootstrap {
+            changed,
+            generated_password: None,
+            used_env,
+            rotated_insecure_default: insecure_default,
+        });
     }
+
+    if changed {
+        return Ok(AdminBootstrap {
+            changed,
+            generated_password: None,
+            used_env,
+            rotated_insecure_default: insecure_default,
+        });
+    }
+
+    if !had_password || insecure_default {
+        let generated = generate_random_password();
+        config
+            .set_web_password(&generated)
+            .map_err(|e| format!("Hachage du mot de passe impossible : {e}"))?;
+        return Ok(AdminBootstrap {
+            changed: true,
+            generated_password: Some(generated),
+            used_env: false,
+            rotated_insecure_default: insecure_default,
+        });
+    }
+    Ok(AdminBootstrap::default())
 }
 
 /// Comparaison à temps constant (pour les chaînes non hachées).
@@ -655,15 +674,28 @@ mod config_more_tests {
         assert!(legacy.verify_web_password("env-secret"));
         assert!(!legacy.verify_web_password("adminadmin"));
 
-        // Mot de passe personnalisé : la config fait foi, l'environnement est ignoré.
+        // Mot de passe personnalisé + nouvel env : l'environnement est la
+        // source de vérité à chaque démarrage et met à jour la config.
         let mut custom = Config::default();
         custom.set_web_password("mon-mot-de-passe").unwrap();
-        let res =
-            bootstrap_admin_credentials(&mut custom, Some("hacker"), Some("other"), None).unwrap();
+        let res = bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None)
+            .unwrap();
+        assert!(res.changed && res.used_env);
+        assert_eq!(custom.web_username, "newadmin");
+        assert!(custom.verify_web_password("other"));
+        assert!(!custom.verify_web_password("mon-mot-de-passe"));
+
+        // Même environnement : aucun changement (pas de réécriture inutile).
+        let res = bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None)
+            .unwrap();
         assert_eq!(res, AdminBootstrap::default());
-        assert_eq!(custom.web_username, "admin");
+
+        // Sans variable d'environnement : le mot de passe personnalisé est conservé.
+        let mut custom = Config::default();
+        custom.set_web_password("mon-mot-de-passe").unwrap();
+        let res = bootstrap_admin_credentials(&mut custom, None, None, None).unwrap();
+        assert_eq!(res, AdminBootstrap::default());
         assert!(custom.verify_web_password("mon-mot-de-passe"));
-        assert!(!custom.verify_web_password("other"));
     }
 
     #[test]
