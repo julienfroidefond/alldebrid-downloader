@@ -25,6 +25,10 @@ WORKDIR /app
 COPY --from=builder /src/target/release/alldebrid-downloader /app/alldebrid-downloader
 ENV AD_DATA_DIR=/data
 ENV AD_LISTEN_ADDR=0.0.0.0
+# Aucun mot de passe n'est embarqué dans l'image : fournir AD_ADMIN_PASSWORD
+# ou AD_ADMIN_PASSWORD_FILE au runtime (--env-file .env / Docker secret).
+# Sans secret, un mot de passe aléatoire est généré au premier démarrage.
+ENV AD_ADMIN_USERNAME=admin
 RUN mkdir -p /data /downloads
 VOLUME ["/data", "/downloads"]
 EXPOSE 3000

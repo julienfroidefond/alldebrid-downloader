@@ -475,6 +475,7 @@ pub async fn settings_update(
             sessions.clear();
         }
         drop(sessions);
+        let _ = tokio::fs::remove_file(state.data_dir.join("initial-admin-password.txt")).await;
         state.log(
             "INFO",
             "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
@@ -1074,6 +1075,8 @@ mod tests {
         let current_cookie = app.session_cookie().await;
         let other_cookie = app.session_cookie().await;
         assert_ne!(current_cookie, other_cookie);
+        let initial_password_file = app.state.data_dir.join("initial-admin-password.txt");
+        std::fs::write(&initial_password_file, "generated\n").unwrap();
 
         // Avant changement : les deux sessions sont valides.
         assert_eq!(
@@ -1105,6 +1108,8 @@ mod tests {
             logs.iter()
                 .any(|l| l.message.contains("sessions ont été révoquées"))
         );
+        // Le fichier de mot de passe initial est supprimé après changement.
+        assert!(!initial_password_file.exists());
 
         // Le nouveau mot de passe est exigé pour se connecter.
         let resp = send(

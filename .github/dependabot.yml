@@ -40,6 +40,7 @@ updates:
           - "axum"
           - "base64"
           - "chrono"
+          - "dotenvy"
           - "futures-util"
           - "reqwest"
           - "tokio-util"

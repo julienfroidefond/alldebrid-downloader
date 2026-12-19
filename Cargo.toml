@@ -12,6 +12,7 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
 fs4 = "1"
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "stream", "rustls", "http2"] }
