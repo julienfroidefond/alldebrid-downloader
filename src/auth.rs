@@ -124,7 +124,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", "test-password"),
         );
         assert!(basic_creds_valid(state, &h).await);
 
@@ -158,7 +158,7 @@ mod tests {
         let mut hb = HeaderMap::new();
         hb.insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", "test-password"),
         );
         assert!(is_authenticated(state, &hb).await);
     }
@@ -192,7 +192,7 @@ mod tests {
         let mut req = get_req("/api/ui/secret", None);
         req.headers_mut().insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", "test-password"),
         );
         let resp = send(&protected, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -587,7 +587,7 @@ mod security_tests {
         let app = TestApp::new(&mock).await;
         let router = app.router();
 
-        let body = "username=admin&password=adminadmin";
+        let body = "username=admin&password=test-password";
         let req = Request::builder()
             .method(Method::POST)
             .uri("/api/v2/auth/login")

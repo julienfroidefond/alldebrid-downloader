@@ -779,10 +779,10 @@ impl TestApp {
         if config.alldebrid_token.trim().is_empty() {
             config.alldebrid_token = "test-token".to_string();
         }
-        // Les tests existants se connectent avec admin/adminadmin : on fixe ce
-        // mot de passe de test (la production n'a plus de mot de passe par défaut).
+        // Les tests d'authentification utilisent un secret explicite, distinct
+        // de toute valeur de configuration de production.
         if !config.has_web_password() {
-            config.set_web_password("adminadmin").unwrap();
+            config.set_web_password("test-password").unwrap();
         }
         config.listen_addr = "127.0.0.1".to_string();
         let config_path = dir.child("config.json");

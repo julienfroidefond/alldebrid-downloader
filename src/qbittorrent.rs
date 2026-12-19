@@ -1008,7 +1008,7 @@ mod tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", "test-password")],
             ),
         )
         .await;
@@ -2075,7 +2075,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", "test-password")],
             ),
         )
         .await;
@@ -2095,7 +2095,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", "test-password")],
             ),
         )
         .await;
@@ -2114,7 +2114,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", "test-password")],
             ),
         )
         .await;
@@ -2131,7 +2131,9 @@ mod security_tests {
             .uri("/api/v2/auth/login")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::from("username=admin&password=adminadmin"))
+            .body(axum::body::Body::from(
+                "username=admin&password=test-password",
+            ))
             .unwrap();
         let resp = send(&router, req).await;
         let cookie = resp.headers()[header::SET_COOKIE]

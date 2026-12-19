@@ -495,7 +495,6 @@ pub async fn settings_update(
             sessions.clear();
         }
         drop(sessions);
-        let _ = tokio::fs::remove_file(state.data_dir.join("initial-admin-password.txt")).await;
         state.log(
             "INFO",
             "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
@@ -1041,7 +1040,7 @@ mod tests {
         {
             let cfg = app.state.config.read().await;
             assert!(cfg.web_password.is_empty());
-            assert!(cfg.verify_web_password("adminadmin"));
+            assert!(cfg.verify_web_password("test-password"));
             assert_eq!(cfg.alldebrid_token, "new-token");
         }
         let persisted = crate::config::Config::load(&app.state.config_path);
@@ -1080,7 +1079,7 @@ mod tests {
             assert!(cfg.alldebrid_token.is_empty());
             assert!(cfg.web_password.is_empty());
             assert!(cfg.verify_web_password("secret"));
-            assert!(!cfg.verify_web_password("adminadmin"));
+            assert!(!cfg.verify_web_password("test-password"));
         }
         let raw_config = std::fs::read_to_string(&app.state.config_path).unwrap();
         assert!(!raw_config.contains("secret"));
@@ -1095,9 +1094,6 @@ mod tests {
         let current_cookie = app.session_cookie().await;
         let other_cookie = app.session_cookie().await;
         assert_ne!(current_cookie, other_cookie);
-        let initial_password_file = app.state.data_dir.join("initial-admin-password.txt");
-        std::fs::write(&initial_password_file, "generated\n").unwrap();
-
         // Avant changement : les deux sessions sont valides.
         assert_eq!(
             send(&router, get_req("/api/ui/me", Some(&other_cookie)))
@@ -1128,16 +1124,13 @@ mod tests {
             logs.iter()
                 .any(|l| l.message.contains("sessions ont été révoquées"))
         );
-        // Le fichier de mot de passe initial est supprimé après changement.
-        assert!(!initial_password_file.exists());
-
         // Le nouveau mot de passe est exigé pour se connecter.
         let resp = send(
             &router,
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", "test-password")],
             ),
         )
         .await;
