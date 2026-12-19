@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::model::Torrent;
+use crate::state::LogEntry;
 use rusqlite::{Connection, params};
 use std::path::Path;
 
@@ -11,13 +12,59 @@ pub fn init(path: &Path) {
     };
     let _ = conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS torrents (hash TEXT PRIMARY KEY, payload TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS torrents (hash TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            level TEXT NOT NULL,
+            message TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_logs_id ON logs(id);",
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+}
+
+pub fn load_logs(db_path: &Path) -> Vec<LogEntry> {
+    init(db_path);
+    let Ok(conn) = Connection::open(db_path) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) =
+        conn.prepare("SELECT ts, level, message FROM logs ORDER BY id DESC LIMIT 500")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok(LogEntry {
+            ts: row.get(0)?,
+            level: row.get(1)?,
+            message: row.get(2)?,
+        })
+    }) else {
+        return Vec::new();
+    };
+    let mut logs: Vec<LogEntry> = rows.filter_map(Result::ok).collect();
+    logs.reverse();
+    logs
+}
+
+pub fn append_log(db_path: &Path, entry: &LogEntry) {
+    init(db_path);
+    let Ok(conn) = Connection::open(db_path) else {
+        return;
+    };
+    let _ = conn.execute(
+        "INSERT INTO logs (ts, level, message) VALUES (?1, ?2, ?3)",
+        params![entry.ts, entry.level, entry.message],
+    );
+    let _ = conn.execute(
+        "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)",
+        [],
+    );
 }
 
 pub fn load_config(db_path: &Path, legacy_path: &Path) -> Config {
