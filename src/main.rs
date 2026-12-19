@@ -298,8 +298,19 @@ async fn main() {
             state.log(
                 "INFO",
                 format!(
-                    "Identifiants administrateur initialisés depuis l'environnement (utilisateur : {bootstrap_username})."
+                    "Identifiants administrateur synchronisés depuis l'environnement (utilisateur : {bootstrap_username})."
                 ),
+            );
+        }
+        if bootstrap.used_env
+            && env_password
+                .as_deref()
+                .map(|p| p.chars().count() < 8)
+                .unwrap_or(false)
+        {
+            state.log(
+                "WARN",
+                "Le mot de passe fourni via AD_ADMIN_PASSWORD fait moins de 8 caractères : préférez un secret plus long.",
             );
         }
         // Le mot de passe n'est plus celui généré au premier démarrage : on retire le fichier.
