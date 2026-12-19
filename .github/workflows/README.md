@@ -11,7 +11,6 @@ Reference for the GitHub Actions pipelines (same conventions as `stripstream-lib
 | `deploy.yml` | push to `main`, manual | change detection, version bump + tag, image build/push to Docker Hub |
 | `codeql.yml` | push to `main`, weekly | CodeQL analysis per language, path-filtered |
 | `security.yml` | weekly cron, manual | Trivy scan of the published image (fixable CRITICAL/HIGH) |
-| `opencode.yml` | `ai` label, `/oc` mentions | OpenCode agent (optional) |
 
 The merge to `main` is deliberately **not re-validated**, so `Rust (fmt · clippy · test)`
 must stay a **required** check on the protected branch (ruleset « Protect main »).
@@ -69,4 +68,3 @@ at repository level to avoid duplicate analyses.
 | `AUTOMERGE_TOKEN` | Fine-grained PAT (`Contents: write`, `Pull requests: write`) for Dependabot merges that trigger `deploy.yml`. |
 | `DEPLOY_KEY` | SSH write deploy key, bypass actor of the « Protect main » ruleset, for pushing version bumps/tags. |
 | `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` | Push to Docker Hub (`julienfroidefond32/alldebrid-downloader`). |
-| `OPENCODE_API_KEY` | Optional, `opencode.yml`. |
