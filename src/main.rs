@@ -11,6 +11,7 @@ mod model;
 mod ops;
 mod qbittorrent;
 mod state;
+mod storage;
 #[cfg(test)]
 mod test_support;
 mod web;
@@ -97,6 +98,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/sync/maindata", get(qbittorrent::sync_maindata))
         // --- API interface web ---
         .route("/api/ui/dashboard", get(api::dashboard))
+        .route("/api/ui/statistics", get(api::statistics))
         .route(
             "/api/ui/settings",
             get(api::settings_get).post(api::settings_update),
@@ -183,7 +185,8 @@ async fn main() {
                 .map(|s| !s.is_empty())
         })
         .unwrap_or(false);
-    let mut config = Config::load(&config_path);
+    let database_path = data_dir.join("data.sqlite");
+    let mut config = storage::load_config(&database_path, &config_path);
     let env_username = std::env::var("AD_ADMIN_USERNAME").ok();
     let env_password = std::env::var("AD_ADMIN_PASSWORD").ok();
     let env_password_file = std::env::var("AD_ADMIN_PASSWORD_FILE").ok();
@@ -201,7 +204,7 @@ async fn main() {
     };
     // Écrit le fichier au premier lancement et persiste les identifiants/migrations.
     if (!config_existed || legacy_plain_password || bootstrap.changed)
-        && let Err(e) = config.save(&config_path)
+        && let Err(e) = storage::save_config(&database_path, &config_path, &config)
     {
         eprintln!("Impossible d'écrire la configuration: {e}");
     }
@@ -373,5 +376,4 @@ async fn main() {
     }
 }
 
-use config::Config;
 use state::AppState;

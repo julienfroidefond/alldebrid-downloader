@@ -6,6 +6,7 @@ use crate::model::{Availability, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::{AppState, LogEntry};
 use axum::Json;
+use axum::extract::Query;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -247,6 +248,25 @@ pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
         },
         torrents: views,
     })
+}
+
+#[derive(Deserialize)]
+pub struct StatsQuery {
+    #[serde(default = "default_stats_range")]
+    range: i64,
+}
+
+fn default_stats_range() -> i64 {
+    86_400
+}
+
+pub async fn statistics(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StatsQuery>,
+) -> Json<Value> {
+    let range = query.range.clamp(3_600, 30 * 24 * 3_600);
+    let samples = state.stats_samples(now() - range).await;
+    Json(json!({ "range": range, "samples": samples }))
 }
 
 #[derive(Serialize)]
