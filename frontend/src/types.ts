@@ -1,9 +1,50 @@
 export type View = "torrents" | "stats" | "settings" | "logs";
 export type Level = "ALL" | "INFO" | "WARN" | "ERROR" | "DEBUG";
-export type TorrentFile = { name: string; size: number; downloaded: number; selected: boolean; status: string };
-export type Torrent = { hash: string; name: string; state: string; availability?: string; progress?: number; downloaded?: number; size?: number; total_size?: number; dlspeed?: number; added_on?: number; category?: string; tags?: string; error?: string; stage?: string; save_path?: string; ad_status?: string; files?: TorrentFile[] };
-export type Overview = { total: number; downloading: number; fetching: number; queued: number; completed: number; unavailable: number; errored: number; dl_speed: number; free_space: number; total_space: number };
+export type TorrentFile = {
+  name: string;
+  size: number;
+  downloaded: number;
+  selected: boolean;
+  status: string;
+};
+export type Torrent = {
+  hash: string;
+  name: string;
+  state: string;
+  availability?: string;
+  progress?: number;
+  downloaded?: number;
+  size?: number;
+  total_size?: number;
+  dlspeed?: number;
+  added_on?: number;
+  category?: string;
+  tags?: string;
+  error?: string;
+  stage?: string;
+  save_path?: string;
+  ad_status?: string;
+  files?: TorrentFile[];
+};
+export type Overview = {
+  total: number;
+  downloading: number;
+  fetching: number;
+  queued: number;
+  completed: number;
+  unavailable: number;
+  errored: number;
+  dl_speed: number;
+  free_space: number;
+  total_space: number;
+};
 export type Dashboard = { overview: Overview; torrents: Torrent[] };
 export type Log = { ts: number; level: string; message: string };
 export type Settings = Record<string, any> & { version?: string };
-export type StatsPoint = { ts: number; speed: number; downloaded: number; active: number; total: number };
+export type StatsPoint = {
+  ts: number;
+  speed: number;
+  downloaded: number;
+  active: number;
+  total: number;
+};
