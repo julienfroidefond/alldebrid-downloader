@@ -1,6 +1,8 @@
-/target
-/data
-/downloads
+target/
+frontend/node_modules/
+frontend/dist/
+data/
+downloads/
 *.part
 .DS_Store
 .env

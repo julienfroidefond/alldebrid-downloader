@@ -22,6 +22,7 @@ on:
       - ".github/workflows/ci.yml"
       - "src/**"
       - "assets/**"
+      - "frontend/**"
       - "Cargo.toml"
       - "Cargo.lock"
   workflow_dispatch:
@@ -57,6 +58,7 @@ jobs:
               - ".github/workflows/ci.yml"
               - "src/**"
               - "assets/**"
+              - "frontend/**"
               - "Cargo.toml"
               - "Cargo.lock"
 
@@ -69,14 +71,39 @@ jobs:
       - name: Test the eligibility rules
         run: .github/scripts/dependabot-eligibility.test.sh
 
+  frontend:
+    name: frontend · typecheck · build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build frontend
+        run: npm ci --prefix frontend && npm run check --prefix frontend && npm run build --prefix frontend
+
   lint:
     name: fmt · clippy
-    needs: changes
+    needs: [changes, frontend]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend assets for Rust
+        run: npm ci --prefix frontend && npm run build --prefix frontend
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -99,12 +126,22 @@ jobs:
 
   test:
     name: test
-    needs: changes
+    needs: [changes, frontend]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend assets for Rust
+        run: npm ci --prefix frontend && npm run build --prefix frontend
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

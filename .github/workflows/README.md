@@ -42,7 +42,7 @@ is required so the merge triggers `deploy.yml`). Policy details: `.github/depend
 
 ## Images & versioning (`deploy.yml`)
 
-On push to `main` that touches application files (`src/`, `assets/`, `Cargo.toml`,
+On push to `main` that touches application files (`src/`, `assets/`, `frontend/`, `Cargo.toml`,
 `Cargo.lock`, `Dockerfile`, `.dockerignore`, `deploy.yml`) or on manual dispatch:
 
 1. bumps the patch version in `Cargo.toml` (or `minor`/`major`, or `none` manually),

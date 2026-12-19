@@ -38,10 +38,13 @@ jobs:
           filters: |
             rust:
               - "src/**"
+              - "frontend/**"
               - "Cargo.toml"
               - "Cargo.lock"
             js:
               - "assets/**/*.js"
+              - "frontend/**/*.ts"
+              - "frontend/**/*.tsx"
             actions:
               - ".github/workflows/**"
               - ".github/scripts/**"

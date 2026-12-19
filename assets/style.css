@@ -1199,12 +1199,28 @@ button.torrent-name:hover { color: var(--accent); }
   .login-card { padding: 26px 20px 20px; border-radius: 18px; }
   .modal-actions .btn { flex: 1; }
   .toasts { right: 10px; left: 10px; bottom: 10px; max-width: none; align-items: stretch; }
+  .topbar-actions { flex: none; }
+  .topbar-title { min-width: 0; }
+  .topbar h1, .page-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .torrent-top { align-items: flex-start; }
+  .torrent-heading { min-width: 0; flex: 1; }
+  .torrent-title-block { min-width: 0; }
+  .torrent-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .torrent-actions { flex-shrink: 0; }
+  .detail-value { overflow-wrap: anywhere; }
+  .modal { padding: 12px; align-items: end; }
+  .modal-card { border-radius: 16px 16px 12px 12px; padding: 18px 16px; max-height: calc(100dvh - 24px); overflow-y: auto; }
+  .modal-actions { display: grid; grid-template-columns: 1fr 1fr; }
 }
 
 @media (max-width: 380px) {
   .stats { grid-template-columns: 1fr; }
   .stats .stat:last-child { grid-column: auto; }
   .brand-text { display: none; }
+  .nav-item { padding-inline: 10px; }
+  .nav-item .nav-label { font-size: 11px; }
+  .stat-value { font-size: 18px; }
+  .torrent-actions .icon-btn { width: 32px; height: 32px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

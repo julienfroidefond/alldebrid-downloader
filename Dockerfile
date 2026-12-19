@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1
 
+FROM node:22-bookworm AS frontend
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend ./
+RUN npm run check && npm run build
+
 FROM rust:1-bookworm AS builder
 # Re-runs apt layers when the build arg changes (see deploy.yml).
 ARG APT_CACHE_BUST=0
@@ -13,6 +20,7 @@ COPY Cargo.toml Cargo.lock* ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked 2>/dev/null || cargo build --release
 COPY src ./src
 COPY assets ./assets
+COPY --from=frontend /src/frontend/dist ./frontend/dist
 RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
