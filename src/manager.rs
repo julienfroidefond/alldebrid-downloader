@@ -859,10 +859,13 @@ mod tests {
                 .unwrap()
                 .contains_key(&"a".repeat(40))
         );
-        assert_eq!(
+        // The small mock file can complete before this assertion runs on a
+        // fast CI worker. Both states prove that the oldest queued torrent
+        // was selected and started; the completion path is checked below.
+        assert!(matches!(
             app.state.snapshot(&"a".repeat(40)).await.unwrap().state,
-            TorrentState::Downloading
-        );
+            TorrentState::Downloading | TorrentState::Completed
+        ));
         assert_eq!(
             app.state.snapshot(&"b".repeat(40)).await.unwrap().state,
             TorrentState::Queued
