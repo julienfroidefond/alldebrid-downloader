@@ -1,6 +1,6 @@
 [package]
 name = "alldebrid-downloader"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 rust-version = "1.89"
 description = "Client de téléchargement de torrents via AllDebrid, compatible API qBittorrent (Sonarr / Radarr / Lidarr...)"
