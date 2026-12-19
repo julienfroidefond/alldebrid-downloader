@@ -4,6 +4,8 @@ use axum::response::{IntoResponse, Response};
 const INDEX: &str = include_str!("../assets/index.html");
 const CSS: &str = include_str!("../assets/style.css");
 const JS: &str = include_str!("../assets/app.js");
+const REACT_INDEX: &str = include_str!("../frontend/dist/index.html");
+const REACT_JS: &str = include_str!("../frontend/dist/react-app.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
 
 pub async fn index() -> Response {
@@ -38,6 +40,31 @@ pub async fn js() -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         JS,
+    )
+        .into_response()
+}
+
+pub async fn react_index() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        REACT_INDEX,
+    )
+        .into_response()
+}
+
+pub async fn react_js() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        REACT_JS,
     )
         .into_response()
 }
@@ -78,8 +105,8 @@ mod tests {
         );
         let html = crate::test_support::body_text(resp).await;
         assert!(html.contains("AllDebrid Downloader"));
-        assert!(html.contains("login-form"));
-        assert!(html.contains("torrent-list"));
+        assert!(html.contains("id=\"root\""));
+        assert!(html.contains("react-app.js"));
 
         let resp = send(&router, get_req("/style.css", None)).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -92,7 +119,7 @@ mod tests {
         let css = crate::test_support::body_text(resp).await;
         assert!(css.contains("--accent"));
 
-        let resp = send(&router, get_req("/app.js", None)).await;
+        let resp = send(&router, get_req("/react-app.js", None)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(
             resp.headers()[header::CONTENT_TYPE]

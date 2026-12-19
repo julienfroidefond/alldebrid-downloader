@@ -234,13 +234,21 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 ## Développement
 
 ```bash
+npm ci --prefix frontend
+npm run check --prefix frontend
+npm run build --prefix frontend
 cargo check
 cargo test
 ```
 
+Le frontend est une application React + TypeScript construite avec Vite. Le build frontend doit
+être exécuté avant `cargo check` ou `cargo run` : Rust embarque `frontend/dist/index.html` et
+`frontend/dist/react-app.js` dans le binaire. Le Dockerfile et la CI effectuent automatiquement
+ces étapes.
+
 ### Tests
 
-La suite compte **107 tests** (unitaires et d'intégration) sans aucun accès réseau réel : un serveur AllDebrid simulé (axum) et le routeur complet de l'application sont utilisés via `tower::ServiceExt::oneshot`.
+La suite compte **109 tests** (unitaires et d'intégration) sans aucun accès réseau réel : un serveur AllDebrid simulé (axum) et le routeur complet de l'application sont utilisés via `tower::ServiceExt::oneshot`.
 
 Couverture mesurée avec `llvm-cov` sur `cargo test` : **~93,4 % des lignes** au global (~95,4 % hors `main.rs`, qui ne contient que le câblage de démarrage). Les modules couverts :
 

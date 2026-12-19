@@ -88,7 +88,7 @@ jobs:
           echo "$changed"
 
           if [ "$build_all" = true ] \
-            || echo "$changed" | grep -qE '^(src/|assets/|Cargo\.toml$|Cargo\.lock$|Dockerfile$|\.dockerignore$|\.github/workflows/deploy\.yml$)'; then
+            || echo "$changed" | grep -qE '^(src/|assets/|frontend/|Cargo\.toml$|Cargo\.lock$|Dockerfile$|\.dockerignore$|\.github/workflows/deploy\.yml$)'; then
             build=true
           else
             build=false

@@ -113,9 +113,11 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         ));
 
     Router::new()
-        .route("/", get(web::index))
+        .route("/", get(web::react_index))
+        .route("/legacy", get(web::index))
         .route("/style.css", get(web::css))
         .route("/app.js", get(web::js))
+        .route("/react-app.js", get(web::react_js))
         .route("/favicon.svg", get(web::favicon))
         .merge(public_api)
         .merge(protected)
