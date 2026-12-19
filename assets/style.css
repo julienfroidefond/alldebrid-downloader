@@ -596,6 +596,22 @@ input::placeholder, textarea::placeholder { color: var(--faint); }
   box-shadow: none;
   outline: none;
 }
+
+.login-card input {
+  appearance: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0a1019;
+  box-shadow: none;
+}
+.login-card input:hover { border-color: var(--border-strong); }
+.login-card input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(255, 138, 61, 0.13);
+}
 input[type="file"] {
   width: 100%;
   font-size: 12px;
