@@ -208,7 +208,12 @@ pub async fn login(
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
-    state.log("INFO", format!("Connexion réussie : {username}"));
+    if state.should_log_login_success(&throttle_key) {
+        state.log(
+            "INFO",
+            format!("Connexion réussie : {username} (ip {peer_ip})"),
+        );
+    }
     resp
 }
 

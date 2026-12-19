@@ -179,7 +179,8 @@
     logsAuto: true,
     modalHash: null,
     pin: null,
-    pinTimer: null
+    pinTimer: null,
+    loginInFlight: false
   };
 
   const FILTERS = [
@@ -258,6 +259,7 @@
 
   async function loginSubmit(e) {
     e.preventDefault();
+    if (state.loginInFlight) return;
     const username = $("#login-username").value.trim();
     const password = $("#login-password").value;
     const err = $("#login-error");
@@ -269,6 +271,7 @@
       return;
     }
     const btn = e.target.querySelector('button[type="submit"]');
+    state.loginInFlight = true;
     if (btn) btn.disabled = true;
     try {
       const body = new URLSearchParams({ username, password }).toString();
@@ -297,6 +300,7 @@
       err.textContent = "Impossible de joindre le serveur.";
       err.hidden = false;
     } finally {
+      state.loginInFlight = false;
       if (btn) btn.disabled = false;
     }
   }

@@ -35,6 +35,7 @@ const LOGIN_WINDOW_SECS: i64 = 600;
 const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_LOCK_BASE_SECS: i64 = 60;
 const LOGIN_LOCK_MAX_SECS: i64 = 900;
+const LOGIN_SUCCESS_LOG_DEDUP_SECS: i64 = 5;
 
 fn sanitize_log_message(message: &str) -> String {
     let cleaned: String = message
@@ -85,6 +86,7 @@ pub struct AppState {
     pub allow_private_url_fetch: AtomicBool,
     pub last_ad_error: Mutex<Option<String>>,
     pub login_attempts: Mutex<HashMap<String, LoginAttempt>>,
+    pub recent_login_success_logs: Mutex<HashMap<String, i64>>,
     save_lock: tokio::sync::Mutex<()>,
 }
 
@@ -158,6 +160,7 @@ impl AppState {
             allow_private_url_fetch: AtomicBool::new(false),
             last_ad_error: Mutex::new(None),
             login_attempts: Mutex::new(HashMap::new()),
+            recent_login_success_logs: Mutex::new(HashMap::new()),
             save_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -203,6 +206,24 @@ impl AppState {
 
     pub fn record_login_success(&self, key: &str) {
         self.login_attempts.lock().unwrap().remove(key);
+    }
+
+    /// Returns whether a successful-login event should be added to the activity log.
+    ///
+    /// Login clients are allowed to create fresh sessions, but repeated identical
+    /// requests within a short window must not flood the visible activity journal.
+    pub fn should_log_login_success(&self, key: &str) -> bool {
+        let now_ts = now();
+        let mut recent = self.recent_login_success_logs.lock().unwrap();
+        recent.retain(|_, ts| now_ts.saturating_sub(*ts) < LOGIN_SUCCESS_LOG_DEDUP_SECS);
+        if recent
+            .get(key)
+            .is_some_and(|ts| now_ts.saturating_sub(*ts) < LOGIN_SUCCESS_LOG_DEDUP_SECS)
+        {
+            return false;
+        }
+        recent.insert(key.to_string(), now_ts);
+        true
     }
 
     pub fn alldebrid(&self, token: impl Into<String>) -> AllDebrid {
@@ -611,6 +632,16 @@ mod security_tests {
         state.record_login_failure(key2);
         assert!(state.login_retry_after(key2).is_none());
         assert_eq!(state.login_attempts.lock().unwrap()[key2].failures, 1);
+    }
+
+    #[tokio::test]
+    async fn successful_login_logs_are_deduplicated_per_client_key() {
+        let dir = TempDir::new();
+        let state = make_state(&dir).await;
+
+        assert!(state.should_log_login_success("127.0.0.1|admin"));
+        assert!(!state.should_log_login_success("127.0.0.1|admin"));
+        assert!(state.should_log_login_success("127.0.0.2|admin"));
     }
 
     #[tokio::test]
