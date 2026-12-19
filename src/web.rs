@@ -1,23 +1,11 @@
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-const INDEX: &str = include_str!("../assets/index.html");
 const CSS: &str = include_str!("../assets/style.css");
-const JS: &str = include_str!("../assets/app.js");
 const REACT_INDEX: &str = include_str!("../frontend/dist/index.html");
 const REACT_JS: &str = include_str!("../frontend/dist/react-app.js");
 const FAVICON: &str = include_str!("../assets/favicon.svg");
-
-pub async fn index() -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        INDEX,
-    )
-        .into_response()
-}
+const MANIFEST: &str = include_str!("../assets/site.webmanifest");
 
 pub async fn css() -> Response {
     (
@@ -26,20 +14,6 @@ pub async fn css() -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         CSS,
-    )
-        .into_response()
-}
-
-pub async fn js() -> Response {
-    (
-        [
-            (
-                header::CONTENT_TYPE,
-                "application/javascript; charset=utf-8",
-            ),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        JS,
     )
         .into_response()
 }
@@ -76,6 +50,29 @@ pub async fn favicon() -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         FAVICON,
+    )
+        .into_response()
+}
+
+pub async fn manifest() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        MANIFEST,
+    )
+        .into_response()
+}
+
+pub async fn apple_touch_icon() -> Response {
+    let bytes = include_bytes!("../assets/apple-touch-icon.png");
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes.as_slice(),
     )
         .into_response()
 }
