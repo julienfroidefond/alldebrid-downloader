@@ -117,6 +117,7 @@ impl AppState {
         let stats_path = data_dir.join("data.sqlite");
         init_stats_db(&stats_path);
         crate::storage::init(&stats_path);
+        let persisted_logs = crate::storage::load_logs(&stats_path);
         let mut torrents: HashMap<String, Torrent> = HashMap::new();
         let persisted = crate::storage::load_torrents(&stats_path, &state_path);
         for mut t in persisted {
@@ -148,7 +149,7 @@ impl AppState {
             stats_path,
             config: RwLock::new(config),
             torrents: RwLock::new(torrents),
-            logs: Mutex::new(VecDeque::new()),
+            logs: Mutex::new(VecDeque::from(persisted_logs)),
             sessions: RwLock::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             alldebrid_user: RwLock::new(None),
@@ -302,12 +303,14 @@ impl AppState {
         let message = sanitize_log_message(&message.into());
         let ts = now();
         eprintln!("{} [{}] {}", format_ts(ts), level, message);
+        let entry = LogEntry {
+            ts,
+            level: level.to_string(),
+            message,
+        };
+        crate::storage::append_log(&self.stats_path, &entry);
         if let Ok(mut logs) = self.logs.lock() {
-            logs.push_back(LogEntry {
-                ts,
-                level: level.to_string(),
-                message,
-            });
+            logs.push_back(entry);
             while logs.len() > 500 {
                 logs.pop_front();
             }
@@ -577,6 +580,23 @@ mod tests {
             .filter(|l| l.level == "WARN")
             .count();
         assert_eq!(warns, 3);
+    }
+
+    #[tokio::test]
+    async fn logs_survive_restart_from_sqlite() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        state.log("INFO", "entrée conservée");
+        state.log("ERROR", "erreur conservée");
+
+        let reloaded = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        let logs: Vec<LogEntry> = reloaded.logs.lock().unwrap().iter().cloned().collect();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].message, "entrée conservée");
+        assert_eq!(logs[0].level, "INFO");
+        assert_eq!(logs[1].message, "erreur conservée");
+        assert_eq!(logs[1].level, "ERROR");
+        assert!(dir.child("data.sqlite").exists());
     }
 
     #[tokio::test]
