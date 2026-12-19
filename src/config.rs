@@ -54,47 +54,31 @@ pub fn verify_password_hash(hash: &str, password: &str) -> bool {
     }
 }
 
-/// Mot de passe aléatoire de 24 caractères hexadécimaux (96 bits d'entropie).
-pub fn generate_random_password() -> String {
-    let raw = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    raw.chars().take(24).collect()
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdminBootstrap {
     pub changed: bool,
-    pub generated_password: Option<String>,
     pub used_env: bool,
-    pub rotated_insecure_default: bool,
 }
 
 /// Initialise les identifiants administrateur au démarrage.
 ///
-/// - `AD_ADMIN_USERNAME` / `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` sont
-///   la source de vérité à chaque démarrage : s'ils sont fournis, ils sont
-///   appliqués (et le hash du mot de passe mis à jour s'il diffère).
-/// - Sans mot de passe d'environnement : si aucun mot de passe n'existe, ou si
-///   la config contient encore l'ancien `adminadmin`, un mot de passe aléatoire
-///   est généré (retourné une seule fois) ; sinon le mot de passe personnalisé
-///   de la configuration (défini via l'interface) est conservé.
+/// `AD_ADMIN_USERNAME` et `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`)
+/// sont obligatoires à chaque démarrage et constituent la source de vérité.
+/// La configuration persistée ne peut jamais servir de compte de secours.
 pub fn bootstrap_admin_credentials(
     config: &mut Config,
     username_env: Option<&str>,
     password_env: Option<&str>,
     password_file_env: Option<&str>,
 ) -> Result<AdminBootstrap, String> {
-    let mut env_username = username_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if env_username.is_none() && config.web_username.trim().is_empty() {
-        env_username = Some("admin".to_string());
-    }
-    let mut env_password = password_env.filter(|s| !s.is_empty()).map(str::to_string);
+    let Some(username) = username_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(
+            "Identifiants administrateur absents : définissez AD_ADMIN_USERNAME et AD_ADMIN_PASSWORD dans l'environnement (.env), ou utilisez AD_ADMIN_PASSWORD_FILE pour le secret."
+                .to_string(),
+        );
+    };
+    let env_password = password_env.filter(|s| !s.is_empty()).map(str::to_string);
+    let mut password = env_password;
     if let Some(path) = password_file_env.map(str::trim).filter(|s| !s.is_empty()) {
         let content = fs::read_to_string(path)
             .map_err(|e| format!("Lecture de AD_ADMIN_PASSWORD_FILE ({path}) impossible : {e}"))?;
@@ -102,60 +86,29 @@ pub fn bootstrap_admin_credentials(
         if pw.is_empty() {
             return Err(format!("AD_ADMIN_PASSWORD_FILE ({path}) est vide"));
         }
-        env_password = Some(pw);
+        password = Some(pw);
     }
+    let Some(password) = password else {
+        return Err(
+            "Mot de passe administrateur absent : définissez AD_ADMIN_PASSWORD ou AD_ADMIN_PASSWORD_FILE dans l'environnement (.env ou Docker secret)."
+                .to_string(),
+        );
+    };
 
-    let had_password = config.has_web_password();
-    let insecure_default = had_password && config.verify_web_password("adminadmin");
-    let mut changed = false;
-    let mut used_env = false;
-
-    if let Some(username) = env_username
-        && config.web_username != username
-    {
-        config.web_username = username;
-        changed = true;
-        used_env = true;
+    let username_changed = config.web_username != username;
+    if username_changed {
+        config.web_username = username.to_string();
     }
-
-    if let Some(pw) = env_password {
-        if !config.verify_web_password(&pw) {
-            config
-                .set_web_password(&pw)
-                .map_err(|e| format!("Hachage du mot de passe impossible : {e}"))?;
-            changed = true;
-            used_env = true;
-        }
-        return Ok(AdminBootstrap {
-            changed,
-            generated_password: None,
-            used_env,
-            rotated_insecure_default: insecure_default,
-        });
-    }
-
-    if changed {
-        return Ok(AdminBootstrap {
-            changed,
-            generated_password: None,
-            used_env,
-            rotated_insecure_default: insecure_default,
-        });
-    }
-
-    if !had_password || insecure_default {
-        let generated = generate_random_password();
+    let password_changed = !config.verify_web_password(&password);
+    if password_changed {
         config
-            .set_web_password(&generated)
+            .set_web_password(&password)
             .map_err(|e| format!("Hachage du mot de passe impossible : {e}"))?;
-        return Ok(AdminBootstrap {
-            changed: true,
-            generated_password: Some(generated),
-            used_env: false,
-            rotated_insecure_default: insecure_default,
-        });
     }
-    Ok(AdminBootstrap::default())
+    Ok(AdminBootstrap {
+        changed: username_changed || password_changed,
+        used_env: true,
+    })
 }
 
 /// Comparaison à temps constant (pour les chaînes non hachées).
@@ -411,7 +364,7 @@ mod tests {
 #[cfg(test)]
 mod config_more_tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::test_support::{TempDir, test_password};
 
     #[test]
     fn defaults_are_sane() {
@@ -421,7 +374,7 @@ mod config_more_tests {
         assert_eq!(cfg.web_username, "admin");
         assert!(cfg.web_password.is_empty());
         assert!(cfg.web_password_hash.is_empty());
-        assert!(!cfg.verify_web_password("adminadmin"));
+        assert!(!cfg.verify_web_password(test_password()));
         assert!(!cfg.has_web_password());
         assert!(cfg.alldebrid_token.is_empty());
         assert!(!cfg.default_save_path.is_empty());
@@ -553,52 +506,49 @@ mod config_more_tests {
     #[test]
     fn password_is_hashed_and_legacy_plaintext_migrates() {
         let mut cfg = Config::default();
-        cfg.set_web_password("s3cret!").unwrap();
+        let configured_password = format!("{}-configured", test_password());
+        cfg.set_web_password(&configured_password).unwrap();
         assert!(cfg.web_password.is_empty());
         assert!(cfg.web_password_hash.starts_with("$argon2"));
-        assert!(!cfg.web_password_hash.contains("s3cret!"));
-        assert!(cfg.verify_web_password("s3cret!"));
-        assert!(!cfg.verify_web_password("adminadmin"));
+        assert!(!cfg.web_password_hash.contains(&configured_password));
+        assert!(cfg.verify_web_password(&configured_password));
+        assert!(!cfg.verify_web_password(test_password()));
 
         // Ancien fichier avec mot de passe en clair : haché au chargement.
         let dir = TempDir::new();
         let path = dir.child("legacy.json");
+        let legacy_password = format!("{}-legacy", test_password());
         let legacy = serde_json::json!({
             "web_username": "admin",
-            "web_password": "legacy-pass"
+            "web_password": legacy_password
         });
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let loaded = Config::load(&path);
         assert!(loaded.web_password.is_empty());
         assert!(loaded.web_password_hash.starts_with("$argon2"));
-        assert!(loaded.verify_web_password("legacy-pass"));
-        assert!(!loaded.verify_web_password("adminadmin"));
+        assert!(loaded.verify_web_password(&legacy_password));
+        assert!(!loaded.verify_web_password(test_password()));
 
         // Le fichier sauvegardé ne contient jamais le mot de passe en clair.
         cfg.save(&dir.child("saved.json")).unwrap();
         let raw = std::fs::read_to_string(dir.child("saved.json")).unwrap();
         assert!(!raw.contains("web_password\""));
-        assert!(!raw.contains("s3cret!"));
+        assert!(!raw.contains(&configured_password));
     }
 
     #[test]
-    fn bootstrap_generates_random_password_when_none_configured() {
+    fn bootstrap_requires_environment_credentials() {
         let mut cfg = Config::default();
-        let res = bootstrap_admin_credentials(&mut cfg, None, None, None).unwrap();
-        assert!(res.changed);
-        assert!(!res.rotated_insecure_default);
-        assert!(!res.used_env);
-        let pw = res.generated_password.unwrap();
-        assert_eq!(pw.len(), 24);
-        assert_ne!(pw, "adminadmin");
-        assert!(cfg.verify_web_password(&pw));
-        assert!(!cfg.verify_web_password("adminadmin"));
-        assert!(cfg.has_web_password());
+        let err = bootstrap_admin_credentials(&mut cfg, None, None, None).unwrap_err();
+        assert!(err.contains("AD_ADMIN_USERNAME"));
+        assert!(err.contains("AD_ADMIN_PASSWORD"));
+        assert!(!cfg.has_web_password());
 
-        // Deux générations donnent des mots de passe différents.
-        let mut cfg2 = Config::default();
-        let res2 = bootstrap_admin_credentials(&mut cfg2, None, None, None).unwrap();
-        assert_ne!(res2.generated_password.as_deref(), Some(pw.as_str()));
+        let err = bootstrap_admin_credentials(&mut cfg, None, Some("secret"), None).unwrap_err();
+        assert!(err.contains("AD_ADMIN_USERNAME"));
+
+        let err = bootstrap_admin_credentials(&mut cfg, Some("admin"), None, None).unwrap_err();
+        assert!(err.contains("AD_ADMIN_PASSWORD_FILE"));
     }
 
     #[test]
@@ -607,7 +557,6 @@ mod config_more_tests {
         let res =
             bootstrap_admin_credentials(&mut cfg, Some(" boss "), Some("s3cret!"), None).unwrap();
         assert!(res.changed && res.used_env);
-        assert!(res.generated_password.is_none());
         assert_eq!(cfg.web_username, "boss");
         assert!(cfg.verify_web_password("s3cret!"));
         assert!(cfg.web_password.is_empty());
@@ -653,29 +602,7 @@ mod config_more_tests {
     }
 
     #[test]
-    fn bootstrap_rotates_legacy_default_and_preserves_custom_password() {
-        // Ancien hash adminadmin : rotation automatique forcée.
-        let mut legacy = Config::default();
-        legacy.set_web_password("adminadmin").unwrap();
-        let res = bootstrap_admin_credentials(&mut legacy, None, None, None).unwrap();
-        assert!(res.changed);
-        assert!(res.rotated_insecure_default);
-        let pw = res.generated_password.unwrap();
-        assert!(!legacy.verify_web_password("adminadmin"));
-        assert!(legacy.verify_web_password(&pw));
-
-        // Ancien hash adminadmin + secret d'environnement : le secret l'emporte.
-        let mut legacy = Config::default();
-        legacy.set_web_password("adminadmin").unwrap();
-        let res = bootstrap_admin_credentials(&mut legacy, Some("root"), Some("env-secret"), None)
-            .unwrap();
-        assert!(res.changed && res.used_env && res.rotated_insecure_default);
-        assert_eq!(legacy.web_username, "root");
-        assert!(legacy.verify_web_password("env-secret"));
-        assert!(!legacy.verify_web_password("adminadmin"));
-
-        // Mot de passe personnalisé + nouvel env : l'environnement est la
-        // source de vérité à chaque démarrage et met à jour la config.
+    fn bootstrap_environment_credentials_are_always_authoritative() {
         let mut custom = Config::default();
         custom.set_web_password("mon-mot-de-passe").unwrap();
         let res = bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None)
@@ -688,14 +615,12 @@ mod config_more_tests {
         // Même environnement : aucun changement (pas de réécriture inutile).
         let res = bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None)
             .unwrap();
-        assert_eq!(res, AdminBootstrap::default());
+        assert!(!res.changed);
+        assert!(res.used_env);
 
-        // Sans variable d'environnement : le mot de passe personnalisé est conservé.
-        let mut custom = Config::default();
-        custom.set_web_password("mon-mot-de-passe").unwrap();
-        let res = bootstrap_admin_credentials(&mut custom, None, None, None).unwrap();
-        assert_eq!(res, AdminBootstrap::default());
-        assert!(custom.verify_web_password("mon-mot-de-passe"));
+        // Même une configuration persistée ne permet pas de démarrer sans env.
+        let err = bootstrap_admin_credentials(&mut custom, None, None, None).unwrap_err();
+        assert!(err.contains("AD_ADMIN_USERNAME"));
     }
 
     #[test]

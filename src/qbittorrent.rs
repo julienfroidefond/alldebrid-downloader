@@ -996,7 +996,8 @@ mod tests {
     use super::*;
     use crate::model::{FileStatus, Torrent, TorrentFile};
     use crate::test_support::{
-        MockAd, TestApp, body_json, body_text, get_req, post_empty, post_form, post_multipart, send,
+        MockAd, TestApp, body_json, body_text, get_req, post_empty, post_form, post_multipart,
+        send, test_password,
     };
     use axum::Router;
     use serde_json::Value;
@@ -1008,7 +1009,7 @@ mod tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", test_password())],
             ),
         )
         .await;
@@ -2047,7 +2048,7 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use crate::test_support::{MockAd, TestApp, body_text, post_form, send};
+    use crate::test_support::{MockAd, TestApp, body_text, post_form, send, test_password};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn login_rate_limit_locks_after_five_failures() {
@@ -2075,7 +2076,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", test_password())],
             ),
         )
         .await;
@@ -2095,7 +2096,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", test_password())],
             ),
         )
         .await;
@@ -2114,7 +2115,7 @@ mod security_tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "adminadmin")],
+                &[("username", "admin"), ("password", test_password())],
             ),
         )
         .await;
@@ -2131,7 +2132,10 @@ mod security_tests {
             .uri("/api/v2/auth/login")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("x-forwarded-proto", "https")
-            .body(axum::body::Body::from("username=admin&password=adminadmin"))
+            .body(axum::body::Body::from(format!(
+                "username=admin&password={}",
+                test_password()
+            )))
             .unwrap();
         let resp = send(&router, req).await;
         let cookie = resp.headers()[header::SET_COOKIE]

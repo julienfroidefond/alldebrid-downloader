@@ -129,24 +129,6 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Écrit un fichier privé (permissions 0600 sur Unix).
-fn write_private_file(path: &std::path::Path, content: &str) {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        if let Ok(mut f) = opts.open(path) {
-            let _ = f.write_all(content.as_bytes());
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(path, content);
-    }
-}
-
 #[tokio::main]
 async fn main() {
     // Charge un éventuel fichier .env local sans écraser les variables déjà définies.
@@ -240,8 +222,6 @@ async fn main() {
 
     let bind_addr = config.listen_addr.clone();
     let bind_port = config.listen_port;
-    let bootstrap_username = config.web_username.clone();
-
     let state = Arc::new(
         AppState::new(
             data_dir.clone(),
@@ -271,56 +251,27 @@ async fn main() {
             "Aucune clé API AllDebrid configurée : ouvrez Réglages pour connecter votre compte",
         );
     }
-    let initial_password_path = data_dir.join("initial-admin-password.txt");
-    if let Some(pw) = bootstrap.generated_password.as_deref() {
-        write_private_file(&initial_password_path, &format!("{pw}\n"));
+    if bootstrap.used_env {
         state.log(
-            "WARN",
+            "INFO",
             format!(
-                "Aucun mot de passe administrateur configuré : mot de passe généré pour « {bootstrap_username} » : {pw}"
+                "Identifiants administrateur chargés depuis l'environnement (utilisateur : {}).",
+                state.config.read().await.web_username
             ),
         );
-        state.log(
-            "WARN",
-            format!(
-                "Ce mot de passe est affiché une seule fois et enregistré dans {} (permissions 600). Changez-le dans Réglages → Serveur & accès.",
-                initial_password_path.display()
-            ),
-        );
-        if bootstrap.rotated_insecure_default {
-            state.log(
-                "WARN",
-                "L'ancien mot de passe par défaut adminadmin a été remplacé automatiquement.",
-            );
-        }
-    } else {
-        if bootstrap.rotated_insecure_default {
-            state.log(
-                "WARN",
-                "L'ancien mot de passe par défaut adminadmin a été remplacé par le secret fourni via AD_ADMIN_PASSWORD / AD_ADMIN_PASSWORD_FILE.",
-            );
-        } else if bootstrap.used_env {
-            state.log(
-                "INFO",
-                format!(
-                    "Identifiants administrateur synchronisés depuis l'environnement (utilisateur : {bootstrap_username})."
-                ),
-            );
-        }
-        if bootstrap.used_env
-            && env_password
-                .as_deref()
-                .map(|p| p.chars().count() < 8)
-                .unwrap_or(false)
-        {
-            state.log(
-                "WARN",
-                "Le mot de passe fourni via AD_ADMIN_PASSWORD fait moins de 8 caractères : préférez un secret plus long.",
-            );
-        }
-        // Le mot de passe n'est plus celui généré au premier démarrage : on retire le fichier.
-        let _ = std::fs::remove_file(&initial_password_path);
     }
+    if env_password
+        .as_deref()
+        .map(|p| p.chars().count() < 8)
+        .unwrap_or(false)
+    {
+        state.log(
+            "WARN",
+            "Le mot de passe fourni via AD_ADMIN_PASSWORD fait moins de 8 caractères : préférez un secret plus long.",
+        );
+    }
+    // Supprime l'ancien artefact éventuel d'une version qui générait un secret.
+    let _ = std::fs::remove_file(data_dir.join("initial-admin-password.txt"));
 
     if !state.config.read().await.alldebrid_token.trim().is_empty() {
         let state_refresh = state.clone();

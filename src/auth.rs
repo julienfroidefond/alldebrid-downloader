@@ -83,7 +83,9 @@ pub async fn require_auth(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{MockAd, TestApp, body_json, body_text, get_req, send};
+    use crate::test_support::{
+        MockAd, TestApp, body_json, body_text, get_req, send, test_password,
+    };
     use axum::http::HeaderValue;
     use axum::routing::get;
     use axum::{Router, middleware};
@@ -124,7 +126,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", test_password()),
         );
         assert!(basic_creds_valid(state, &h).await);
 
@@ -158,7 +160,7 @@ mod tests {
         let mut hb = HeaderMap::new();
         hb.insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", test_password()),
         );
         assert!(is_authenticated(state, &hb).await);
     }
@@ -192,7 +194,7 @@ mod tests {
         let mut req = get_req("/api/ui/secret", None);
         req.headers_mut().insert(
             header::AUTHORIZATION,
-            auth_header_basic("admin", "adminadmin"),
+            auth_header_basic("admin", test_password()),
         );
         let resp = send(&protected, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -347,7 +349,9 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use crate::test_support::{MockAd, TestApp, body_json, body_text, get_req, send};
+    use crate::test_support::{
+        MockAd, TestApp, body_json, body_text, get_req, send, test_password,
+    };
     use axum::Router;
     use axum::body::Body;
     use axum::middleware;
@@ -587,14 +591,14 @@ mod security_tests {
         let app = TestApp::new(&mock).await;
         let router = app.router();
 
-        let body = "username=admin&password=adminadmin";
+        let body = format!("username=admin&password={}", test_password());
         let req = Request::builder()
             .method(Method::POST)
             .uri("/api/v2/auth/login")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("host", "127.0.0.1:3000")
             .header("origin", "http://evil.example")
-            .body(Body::from(body))
+            .body(Body::from(body.clone()))
             .unwrap();
         let resp = send(&router, req).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);

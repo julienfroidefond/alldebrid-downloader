@@ -15,12 +15,19 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 pub struct TempDir {
     pub path: PathBuf,
+}
+
+pub fn test_password() -> &'static str {
+    static PASSWORD: OnceLock<String> = OnceLock::new();
+    PASSWORD
+        .get_or_init(|| format!("test-{}", uuid::Uuid::new_v4()))
+        .as_str()
 }
 
 impl TempDir {
@@ -779,10 +786,10 @@ impl TestApp {
         if config.alldebrid_token.trim().is_empty() {
             config.alldebrid_token = "test-token".to_string();
         }
-        // Les tests existants se connectent avec admin/adminadmin : on fixe ce
-        // mot de passe de test (la production n'a plus de mot de passe par défaut).
+        // Les tests d'authentification utilisent un secret explicite, distinct
+        // de toute valeur de configuration de production.
         if !config.has_web_password() {
-            config.set_web_password("adminadmin").unwrap();
+            config.set_web_password(test_password()).unwrap();
         }
         config.listen_addr = "127.0.0.1".to_string();
         let config_path = dir.child("config.json");
