@@ -48,6 +48,8 @@ jobs:
     # Skip the run triggered by the version-bump commit itself.
     if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: bump version to') }}"
     runs-on: ubuntu-latest
+    outputs:
+      any: ${{ steps.detect.outputs.any }}
     steps:
       - name: Check required secrets
         env:
@@ -199,3 +201,35 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:${{ env.VERSION }}
           cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:buildcache
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:buildcache,mode=max
+
+  # Runs on the Mac mini (self-hosted runner, OrbStack). Pulls the image that
+  # was just pushed and restarts the media-tools stack from the local
+  # docker-stack checkout.
+  #
+  # Guarded on the repository so a fork can never reach the self-hosted runner,
+  # and only reachable from a push to main (the workflow has no pull_request
+  # trigger).
+  deploy:
+    name: Deploy to Mac mini
+    needs: build-and-push
+    if: >-
+      needs.build-and-push.outputs.any == 'true' &&
+      github.repository == 'julienfroidefond/alldebrid-downloader'
+    runs-on: [self-hosted, mac-mini]
+    steps:
+      - name: Pull image & restart stack
+        run: |
+          set -euo pipefail
+          # OrbStack's docker CLI ignores DOCKER_CONFIG (and --config) and always
+          # uses the macOS keychain credential helper declared in
+          # ~/.docker/config.json, which is unreachable from the runner's
+          # non-interactive launchd session. The image is public, so shadow the
+          # helper and let the pull run anonymously.
+          HELPER_DIR="$(mktemp -d)"
+          printf '#!/bin/sh\ncase "$1" in\n  get) echo "credentials not found in native keychain"; exit 1 ;;\n  store) cat >/dev/null; exit 0 ;;\n  erase) exit 0 ;;\n  list) echo "{}"; exit 0 ;;\nesac\nexit 0\n' > "$HELPER_DIR/docker-credential-osxkeychain"
+          chmod +x "$HELPER_DIR/docker-credential-osxkeychain"
+          export PATH="$HELPER_DIR:$PATH"
+
+          cd /Users/julienfroidefond/Sites/docker-stack
+          docker pull julienfroidefond32/alldebrid-downloader:latest
+          BUILDKIT_PROGRESS=plain ./scripts/stack.sh up media-tools
