@@ -239,3 +239,5 @@ Structure :
 - Un seul compte AllDebrid et un seul utilisateur web.
 - Les magnets actifs côté AllDebrid peuvent expirer ou être supprimés : l'application les signale comme introuvables/indisponibles et permet de réessayer.
 - En cas de vérification email demandée par AllDebrid (`AUTH_BLOCKED`), l'erreur est affichée dans les réglages/journaux ; il faut valider la connexion depuis le site AllDebrid avant de retester.
+
+<!-- ci check -->
