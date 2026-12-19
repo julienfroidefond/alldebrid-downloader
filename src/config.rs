@@ -364,7 +364,7 @@ mod tests {
 #[cfg(test)]
 mod config_more_tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::test_support::{TempDir, test_password};
 
     #[test]
     fn defaults_are_sane() {
@@ -374,7 +374,7 @@ mod config_more_tests {
         assert_eq!(cfg.web_username, "admin");
         assert!(cfg.web_password.is_empty());
         assert!(cfg.web_password_hash.is_empty());
-        assert!(!cfg.verify_web_password("not-the-configured-password"));
+        assert!(!cfg.verify_web_password(test_password()));
         assert!(!cfg.has_web_password());
         assert!(cfg.alldebrid_token.is_empty());
         assert!(!cfg.default_save_path.is_empty());
@@ -506,32 +506,34 @@ mod config_more_tests {
     #[test]
     fn password_is_hashed_and_legacy_plaintext_migrates() {
         let mut cfg = Config::default();
-        cfg.set_web_password("s3cret!").unwrap();
+        let configured_password = format!("{}-configured", test_password());
+        cfg.set_web_password(&configured_password).unwrap();
         assert!(cfg.web_password.is_empty());
         assert!(cfg.web_password_hash.starts_with("$argon2"));
-        assert!(!cfg.web_password_hash.contains("s3cret!"));
-        assert!(cfg.verify_web_password("s3cret!"));
-        assert!(!cfg.verify_web_password("not-the-configured-password"));
+        assert!(!cfg.web_password_hash.contains(&configured_password));
+        assert!(cfg.verify_web_password(&configured_password));
+        assert!(!cfg.verify_web_password(test_password()));
 
         // Ancien fichier avec mot de passe en clair : haché au chargement.
         let dir = TempDir::new();
         let path = dir.child("legacy.json");
+        let legacy_password = format!("{}-legacy", test_password());
         let legacy = serde_json::json!({
             "web_username": "admin",
-            "web_password": "legacy-pass"
+            "web_password": legacy_password
         });
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let loaded = Config::load(&path);
         assert!(loaded.web_password.is_empty());
         assert!(loaded.web_password_hash.starts_with("$argon2"));
-        assert!(loaded.verify_web_password("legacy-pass"));
-        assert!(!loaded.verify_web_password("not-the-configured-password"));
+        assert!(loaded.verify_web_password(&legacy_password));
+        assert!(!loaded.verify_web_password(test_password()));
 
         // Le fichier sauvegardé ne contient jamais le mot de passe en clair.
         cfg.save(&dir.child("saved.json")).unwrap();
         let raw = std::fs::read_to_string(dir.child("saved.json")).unwrap();
         assert!(!raw.contains("web_password\""));
-        assert!(!raw.contains("s3cret!"));
+        assert!(!raw.contains(&configured_password));
     }
 
     #[test]

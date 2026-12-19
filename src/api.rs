@@ -733,6 +733,7 @@ mod tests {
     use crate::model::{FileStatus, Torrent, TorrentFile};
     use crate::test_support::{
         MockAd, TestApp, body_json, body_text, get_req, post_empty, post_form, post_json, send,
+        test_password,
     };
     use uuid::Uuid;
 
@@ -1040,7 +1041,7 @@ mod tests {
         {
             let cfg = app.state.config.read().await;
             assert!(cfg.web_password.is_empty());
-            assert!(cfg.verify_web_password("test-password"));
+            assert!(cfg.verify_web_password(test_password()));
             assert_eq!(cfg.alldebrid_token, "new-token");
         }
         let persisted = crate::config::Config::load(&app.state.config_path);
@@ -1079,7 +1080,7 @@ mod tests {
             assert!(cfg.alldebrid_token.is_empty());
             assert!(cfg.web_password.is_empty());
             assert!(cfg.verify_web_password("secret"));
-            assert!(!cfg.verify_web_password("test-password"));
+            assert!(!cfg.verify_web_password(test_password()));
         }
         let raw_config = std::fs::read_to_string(&app.state.config_path).unwrap();
         assert!(!raw_config.contains("secret"));
@@ -1130,7 +1131,7 @@ mod tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "test-password")],
+                &[("username", "admin"), ("password", test_password())],
             ),
         )
         .await;
