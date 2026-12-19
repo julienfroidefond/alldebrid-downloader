@@ -36,6 +36,5 @@ ENV AD_LISTEN_ADDR=0.0.0.0
 # Aucun compte n'est embarqué dans l'image : fournir AD_ADMIN_USERNAME et
 # AD_ADMIN_PASSWORD (ou AD_ADMIN_PASSWORD_FILE) au runtime.
 RUN mkdir -p /data /downloads
-VOLUME ["/data", "/downloads"]
 EXPOSE 3000
 ENTRYPOINT ["/app/alldebrid-downloader"]
