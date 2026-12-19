@@ -32,6 +32,8 @@ Un seul binaire embarque le serveur HTTP, le moteur de téléchargement, la pers
 Prérequis : Rust ≥ 1.89 (édition 2024, testé avec Rust 1.100).
 
 ```bash
+cp .env.example .env
+# Éditer .env : AD_ADMIN_USERNAME et AD_ADMIN_PASSWORD (secret long et aléatoire)
 cargo build --release
 ./target/release/alldebrid-downloader
 ```
@@ -42,10 +44,25 @@ Ou directement :
 cargo run --release
 ```
 
+### Identifiants au premier démarrage (aucun compte par défaut)
+
+Il n'y a **plus de compte `admin / adminadmin` par défaut**. Le fichier `.env` à la racine (chargé automatiquement, ignoré par git et par l'image Docker) fournit les identifiants initiaux :
+
+```dotenv
+AD_ADMIN_USERNAME=admin
+AD_ADMIN_PASSWORD=un-secret-long-et-aleatoire
+# ou, en production / Docker secret :
+# AD_ADMIN_PASSWORD_FILE=/run/secrets/alldebrid_admin_password
+```
+
+- Si `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`, prioritaire) est fourni, il est haché en Argon2id et stocké dans `data/config.json` (jamais en clair).
+- Sans secret fourni, un **mot de passe aléatoire** est généré au premier démarrage, affiché une seule fois dans les journaux et écrit dans `data/initial-admin-password.txt` (permissions `600`). Il est supprimé dès que le mot de passe est changé dans *Réglages → Serveur & accès*.
+- Un ancien `config.json` contenant encore le mot de passe par défaut `adminadmin` est automatiquement migré : le secret d'environnement est utilisé s'il est fourni, sinon un mot de passe aléatoire remplace `adminadmin`.
+- Une fois un mot de passe personnalisé défini (interface ou `.env` initial), la configuration fait foi : modifier `.env` ne l'écrase pas. Pour changer le mot de passe, utilisez *Réglages → Serveur & accès*.
+
 Par défaut :
 
 - Interface web & API : **http://localhost:3000**
-- Identifiants : **admin / adminadmin** (à changer dans *Réglages → Serveur & accès*)
 - Dossier de données : `./data` (`config.json`, `torrents.json`)
 - Dossier de téléchargement par défaut : `./downloads`
 - Écoute locale par défaut (`127.0.0.1`) : pour un accès depuis le réseau ou un autre conteneur, mettez `listen_addr` à `0.0.0.0` dans les réglages ou définissez `AD_LISTEN_ADDR=0.0.0.0` (déjà fait dans l'image Docker).
@@ -59,6 +76,9 @@ Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllD
 | Variable | Défaut | Description |
 |---|---|---|
 | `AD_DATA_DIR` | `./data` | Dossier contenant `config.json` et `torrents.json`. |
+| `AD_ADMIN_USERNAME` | `admin` | Identifiant administrateur initial (utilisé seulement si aucun mot de passe n'existe ou lors de la rotation d'un ancien `adminadmin`). |
+| `AD_ADMIN_PASSWORD` | *(aucun)* | Mot de passe administrateur initial. Sans lui, un mot de passe aléatoire est généré au premier démarrage. |
+| `AD_ADMIN_PASSWORD_FILE` | *(aucun)* | Chemin d'un fichier contenant le mot de passe (Docker secret). Prioritaire sur `AD_ADMIN_PASSWORD`. |
 | `AD_API_BASE` | `https://api.alldebrid.com` | URL de base de l'API AllDebrid (utile pour un proxy ou des tests). |
 | `AD_LISTEN_ADDR` | valeur de `listen_addr` | Surcharge l'adresse d'écoute (non persistée). Défaut du fichier : `127.0.0.1`. L'image Docker positionne `0.0.0.0`. |
 | `AD_LISTEN_PORT` | valeur de `listen_port` | Surcharge le port d'écoute (non persistée). Défaut : `3000`. |
@@ -104,9 +124,12 @@ L'image est construite et publiée sur Docker Hub par GitHub Actions (`deploy.ym
 `julienfroidefond32/alldebrid-downloader:latest` (et `:version` à chaque release).
 
 ```bash
+cp .env.example .env
+# Éditer .env : AD_ADMIN_USERNAME et AD_ADMIN_PASSWORD
 docker pull julienfroidefond32/alldebrid-downloader:latest
 docker run -d \
   --name alldebrid-downloader \
+  --env-file .env \
   -p 3000:3000 \
   -v ./data:/data \
   -v /chemin/vers/downloads:/downloads \
@@ -120,11 +143,27 @@ Ou en local :
 docker build -t alldebrid-downloader .
 docker run -d \
   --name alldebrid-downloader \
+  --env-file .env \
   -p 3000:3000 \
   -v ./data:/data \
   -v /chemin/vers/downloads:/downloads \
   -e AD_DATA_DIR=/data \
   alldebrid-downloader
+```
+
+Avec un Docker secret (recommandé en production) :
+
+```bash
+printf '%s' 'un-secret-long-et-aleatoire' > ./admin_password.txt
+docker run -d \
+  --name alldebrid-downloader \
+  -e AD_ADMIN_USERNAME=admin \
+  -e AD_ADMIN_PASSWORD_FILE=/run/secrets/admin_password \
+  --mount type=bind,source="$(pwd)/admin_password.txt",target=/run/secrets/admin_password,readonly \
+  -p 3000:3000 \
+  -v ./data:/data \
+  -v /chemin/vers/downloads:/downloads \
+  julienfroidefond32/alldebrid-downloader:latest
 ```
 
 Exemple `docker-compose.yml` :
@@ -134,6 +173,8 @@ services:
   alldebrid-downloader:
     image: julienfroidefond32/alldebrid-downloader:latest
     # ou build: .
+    env_file:
+      - .env
     ports:
       - "3000:3000"
     volumes:
@@ -143,6 +184,8 @@ services:
       AD_DATA_DIR: /data
     restart: unless-stopped
 ```
+
+`.env` n'est jamais copié dans l'image (`.dockerignore`) ni commité (`.gitignore`). Ne mettez jamais le mot de passe dans un `ARG`/`ENV` du `Dockerfile`.
 
 Pensez à configurer le dossier de téléchargement par défaut sur `/downloads` (ou les catégories vers `/downloads/tv`, `/downloads/movies`) pour que Sonarr/Radarr voient les mêmes chemins que le conteneur. L'image définit `AD_LISTEN_ADDR=0.0.0.0` pour que le port publié soit accessible (le fichier de config par défaut, hors Docker, écoute sur `127.0.0.1`).
 
@@ -171,9 +214,9 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 
 ## Sécurité
 
-- **Changez le mot de passe par défaut `adminadmin`** dès le premier lancement (Réglages → Serveur & accès).
+- **Aucun compte par défaut** : pas de `admin / adminadmin` embarqué. Les identifiants initiaux viennent de `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` (`.env` ou Docker secret), sinon un mot de passe aléatoire est généré au premier démarrage (affiché une fois, fichier `data/initial-admin-password.txt` en `600`, supprimé au changement). Un ancien `adminadmin` est automatiquement remplacé.
 - **Écoute locale par défaut** : le serveur écoute sur `127.0.0.1:3000` et n'est donc pas exposé au réseau sans action explicite (`listen_addr` dans les réglages ou `AD_LISTEN_ADDR=0.0.0.0`). L'image Docker utilise `0.0.0.0` pour que le port publié fonctionne ; ne publiez ce port que sur un réseau de confiance ou derrière un reverse proxy.
-- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions.
+- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` n'est utilisé qu'à l'initialisation/rotation et n'est jamais écrit en clair dans `config.json` ; protégez `.env` (`chmod 600`) et ne le commitez pas.
 - **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax`, `Secure` automatiquement lorsque `X-Forwarded-Proto: https` est fourni par un reverse proxy. L'API qBittorrent accepte aussi HTTP Basic.
 - **Anti-bruteforce** : après 5 échecs de connexion, verrouillage progressif (60 s, puis 120 s, 240 s, 480 s, plafonné à 15 min) par couple IP + identifiant.
 - **CSRF** : les requêtes mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) avec un en-tête `Origin`, `Referer` ou `Sec-Fetch-Site` non même-origine sont refusées (les clients sans navigateur comme Sonarr/Radarr ne sont pas impactés).
@@ -197,19 +240,20 @@ cargo test
 
 ### Tests
 
-La suite compte **104 tests** (unitaires et d'intégration) sans aucun accès réseau réel : un serveur AllDebrid simulé (axum) et le routeur complet de l'application sont utilisés via `tower::ServiceExt::oneshot`.
+La suite compte **107 tests** (unitaires et d'intégration) sans aucun accès réseau réel : un serveur AllDebrid simulé (axum) et le routeur complet de l'application sont utilisés via `tower::ServiceExt::oneshot`.
 
-Couverture mesurée avec `llvm-cov` sur `cargo test` : **~93,5 % des lignes** au global (~95,1 % hors `main.rs`, qui ne contient que le câblage de démarrage). Les modules couverts :
+Couverture mesurée avec `llvm-cov` sur `cargo test` : **~93,4 % des lignes** au global (~95,4 % hors `main.rs`, qui ne contient que le câblage de démarrage). Les modules couverts :
 
 | Module | Couverture lignes |
 |---|---|
 | `model.rs`, `web.rs` | 100 % |
-| `auth.rs`, `qbittorrent.rs`, `config.rs` | ~97,5–97,8 % |
-| `api.rs`, `state.rs` | ~97,4 % |
-| `ops.rs` | ~94,9 % |
-| `manager.rs` | ~93,1 % |
-| `downloader.rs` | ~90,0 % |
-| `alldebrid.rs` | ~88,1 % |
+| `auth.rs`, `qbittorrent.rs` | ~97,9–98,4 % |
+| `config.rs`, `api.rs` | ~97,5–97,7 % |
+| `state.rs` | ~96,9 % |
+| `ops.rs` | ~95,6 % |
+| `manager.rs` | ~93,2 % |
+| `downloader.rs` | ~90,8 % |
+| `alldebrid.rs` | ~87,0 % |
 
 Ce qui est testé notamment : parsing des magnets (hex/base32), planification des chemins, filtres de fichiers, CRUD catégories, toutes les routes qBittorrent (auth, préférences, ajout multipart magnets/.torrent, info/filtres/tri/pagination, pause/reprise, suppression, fichiers/propriétés/trackers, transfert/sync), réglages et PIN, tableau de bord, téléchargements réels contre le serveur simulé (fichier unique, multi-fichiers, reprise `Range`, `.part`, flux tronqué, erreurs HTTP/déverrouillage, annulation), suivi AllDebrid (codes de statut, indisponibilité, repli sur statut individuel, relance auto), persistance/rechargement de l'état et **sécurité** (hachage Argon2id + migration, anti-bruteforce, révocation de sessions, CSRF, en-têtes de sécurité, SSRF et classification IP, traversée de chemins, permissions `600`, neutralisation des journaux).
 

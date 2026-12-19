@@ -125,8 +125,28 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Écrit un fichier privé (permissions 0600 sur Unix).
+fn write_private_file(path: &std::path::Path, content: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        if let Ok(mut f) = opts.open(path) {
+            let _ = f.write_all(content.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, content);
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    // Charge un éventuel fichier .env local sans écraser les variables déjà définies.
+    let _ = dotenvy::dotenv();
     let data_dir_raw = std::env::var("AD_DATA_DIR").unwrap_or_else(|_| "data".to_string());
     let data_dir_path = PathBuf::from(&data_dir_raw);
     let data_dir = if data_dir_path.is_absolute() {
@@ -162,9 +182,23 @@ async fn main() {
         })
         .unwrap_or(false);
     let mut config = Config::load(&config_path);
-    // Écrit le fichier au premier lancement et persiste immédiatement la migration
-    // d'un éventuel ancien mot de passe en clair vers son hash Argon2id.
-    if (!config_existed || legacy_plain_password)
+    let env_username = std::env::var("AD_ADMIN_USERNAME").ok();
+    let env_password = std::env::var("AD_ADMIN_PASSWORD").ok();
+    let env_password_file = std::env::var("AD_ADMIN_PASSWORD_FILE").ok();
+    let bootstrap = match config::bootstrap_admin_credentials(
+        &mut config,
+        env_username.as_deref(),
+        env_password.as_deref(),
+        env_password_file.as_deref(),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Configuration des identifiants administrateur impossible : {e}");
+            std::process::exit(1);
+        }
+    };
+    // Écrit le fichier au premier lancement et persiste les identifiants/migrations.
+    if (!config_existed || legacy_plain_password || bootstrap.changed)
         && let Err(e) = config.save(&config_path)
     {
         eprintln!("Impossible d'écrire la configuration: {e}");
@@ -201,8 +235,7 @@ async fn main() {
 
     let bind_addr = config.listen_addr.clone();
     let bind_port = config.listen_port;
-    let username = config.web_username.clone();
-    let default_password = config.verify_web_password("adminadmin");
+    let bootstrap_username = config.web_username.clone();
 
     let state = Arc::new(
         AppState::new(
@@ -233,11 +266,44 @@ async fn main() {
             "Aucune clé API AllDebrid configurée : ouvrez Réglages pour connecter votre compte",
         );
     }
-    if default_password {
+    let initial_password_path = data_dir.join("initial-admin-password.txt");
+    if let Some(pw) = bootstrap.generated_password.as_deref() {
+        write_private_file(&initial_password_path, &format!("{pw}\n"));
         state.log(
             "WARN",
-            format!("Mot de passe web par défaut (admin / adminadmin) : pensez à le changer dans Réglages (utilisateur actuel : {username})"),
+            format!(
+                "Aucun mot de passe administrateur configuré : mot de passe généré pour « {bootstrap_username} » : {pw}"
+            ),
         );
+        state.log(
+            "WARN",
+            format!(
+                "Ce mot de passe est affiché une seule fois et enregistré dans {} (permissions 600). Changez-le dans Réglages → Serveur & accès.",
+                initial_password_path.display()
+            ),
+        );
+        if bootstrap.rotated_insecure_default {
+            state.log(
+                "WARN",
+                "L'ancien mot de passe par défaut adminadmin a été remplacé automatiquement.",
+            );
+        }
+    } else {
+        if bootstrap.rotated_insecure_default {
+            state.log(
+                "WARN",
+                "L'ancien mot de passe par défaut adminadmin a été remplacé par le secret fourni via AD_ADMIN_PASSWORD / AD_ADMIN_PASSWORD_FILE.",
+            );
+        } else if bootstrap.used_env {
+            state.log(
+                "INFO",
+                format!(
+                    "Identifiants administrateur initialisés depuis l'environnement (utilisateur : {bootstrap_username})."
+                ),
+            );
+        }
+        // Le mot de passe n'est plus celui généré au premier démarrage : on retire le fichier.
+        let _ = std::fs::remove_file(&initial_password_path);
     }
 
     if !state.config.read().await.alldebrid_token.trim().is_empty() {
