@@ -1231,6 +1231,7 @@ button.torrent-name:hover { color: var(--accent); }
     margin: 0;
     justify-content: flex-end;
   }
+  .sidebar-foot .account-card { display: none; }
   .account-card { padding: 5px 8px; border-radius: 10px; }
   .account-avatar { width: 28px; height: 28px; border-radius: 8px; }
   .account-sub { display: none; }
