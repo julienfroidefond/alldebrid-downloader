@@ -26,6 +26,11 @@ pub struct StatsSample {
     pub downloaded: u64,
     pub active: usize,
     pub total: usize,
+    pub completed: usize,
+    pub fetching: usize,
+    pub queued: usize,
+    pub errors: usize,
+    pub paused: usize,
 }
 
 #[derive(Clone)]
@@ -237,7 +242,17 @@ impl AppState {
 
     /// Persists one low-frequency sample used by the statistics dashboard.
     pub async fn record_stats_sample(&self) {
-        let (speed, downloaded, active, total): (u64, u64, usize, usize) = {
+        let (speed, downloaded, active, total, completed, fetching, queued, errors, paused): (
+            u64,
+            u64,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ) = {
             let torrents = self.torrents.read().await;
             (
                 torrents
@@ -258,6 +273,26 @@ impl AppState {
                     })
                     .count(),
                 torrents.len(),
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Completed)
+                    .count(),
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Fetching)
+                    .count(),
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Queued)
+                    .count(),
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Error)
+                    .count(),
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Paused)
+                    .count(),
             )
         };
         let path = self.stats_path.clone();
@@ -265,10 +300,26 @@ impl AppState {
         let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
             let conn = rusqlite::Connection::open(path)?;
             conn.execute(
-                "INSERT OR REPLACE INTO samples (ts, speed, downloaded, active, total) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![ts, speed as i64, downloaded as i64, active as i64, total as i64],
+                "INSERT OR REPLACE INTO samples
+                 (ts, speed, downloaded, active, total, completed, fetching, queued, errors, paused)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    ts,
+                    speed as i64,
+                    downloaded as i64,
+                    active as i64,
+                    total as i64,
+                    completed as i64,
+                    fetching as i64,
+                    queued as i64,
+                    errors as i64,
+                    paused as i64,
+                ],
             )?;
-            conn.execute("DELETE FROM samples WHERE ts < ?1", rusqlite::params![ts - 30 * 24 * 3600])?;
+            conn.execute(
+                "DELETE FROM samples WHERE ts < ?1",
+                rusqlite::params![ts - 30 * 24 * 3600],
+            )?;
             rusqlite::Result::Ok(())
         })
         .await;
@@ -281,7 +332,8 @@ impl AppState {
                 return Vec::new();
             };
             let Ok(mut stmt) = conn.prepare(
-                "SELECT ts, speed, downloaded, active, total FROM samples WHERE ts >= ?1 ORDER BY ts",
+                "SELECT ts, speed, downloaded, active, total, completed, fetching, queued, errors, paused
+                 FROM samples WHERE ts >= ?1 ORDER BY ts",
             ) else {
                 return Vec::new();
             };
@@ -292,6 +344,11 @@ impl AppState {
                     downloaded: row.get::<_, i64>(2)?.max(0) as u64,
                     active: row.get::<_, i64>(3)?.max(0) as usize,
                     total: row.get::<_, i64>(4)?.max(0) as usize,
+                    completed: row.get::<_, i64>(5)?.max(0) as usize,
+                    fetching: row.get::<_, i64>(6)?.max(0) as usize,
+                    queued: row.get::<_, i64>(7)?.max(0) as usize,
+                    errors: row.get::<_, i64>(8)?.max(0) as usize,
+                    paused: row.get::<_, i64>(9)?.max(0) as usize,
                 })
             });
             rows.map(|items| items.filter_map(Result::ok).collect())
@@ -395,10 +452,22 @@ fn init_stats_db(path: &std::path::Path) {
             speed INTEGER NOT NULL,
             downloaded INTEGER NOT NULL,
             active INTEGER NOT NULL,
-            total INTEGER NOT NULL
+            total INTEGER NOT NULL,
+            completed INTEGER NOT NULL DEFAULT 0,
+            fetching INTEGER NOT NULL DEFAULT 0,
+            queued INTEGER NOT NULL DEFAULT 0,
+            errors INTEGER NOT NULL DEFAULT 0,
+            paused INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);",
     );
+    // Migrate databases created before the status counters were added.
+    for column in ["completed", "fetching", "queued", "errors", "paused"] {
+        let _ = conn.execute(
+            &format!("ALTER TABLE samples ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+            [],
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

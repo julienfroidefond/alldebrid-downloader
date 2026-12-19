@@ -47,4 +47,9 @@ export type StatsPoint = {
   downloaded: number;
   active: number;
   total: number;
+  completed: number;
+  fetching: number;
+  queued: number;
+  errors: number;
+  paused: number;
 };
