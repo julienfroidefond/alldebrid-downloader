@@ -116,10 +116,15 @@
                 <input id="search-input" type="search" placeholder="Rechercher un torrent…" aria-label="Rechercher un torrent" autocomplete="off">
               </label>
             </div>
-            <button id="toggle-add-btn" class="btn btn-primary" type="button">
-              <span class="icon" data-icon="plus"></span>
-              <span>Ajouter un torrent</span>
-            </button>
+            <div class="row gap-sm">
+              <button id="toggle-density-btn" class="btn btn-ghost btn-icon" type="button" title="Vue compacte" aria-label="Activer la vue compacte" aria-pressed="false">
+                <span class="icon" data-icon="list"></span>
+              </button>
+              <button id="toggle-add-btn" class="btn btn-primary" type="button">
+                <span class="icon" data-icon="plus"></span>
+                <span>Ajouter un torrent</span>
+              </button>
+            </div>
           </div>
 
           <div id="add-panel" class="add-panel hidden">
@@ -171,9 +176,17 @@
           <div class="panel-head">
             <div>
               <h2 class="panel-title">Journal d'activité</h2>
-              <p class="panel-sub">Les 500 derniers événements du serveur</p>
+              <p class="panel-sub">Les 500 derniers événements du serveur · <span id="logs-count">0 affiché</span></p>
             </div>
             <div class="row gap-sm">
+              <label class="sr-only" for="logs-level">Filtrer les journaux par niveau</label>
+              <select id="logs-level" class="logs-level-filter">
+                <option value="ALL">Tous</option>
+                <option value="ERROR">Erreurs</option>
+                <option value="WARN">Avertissements</option>
+                <option value="INFO">Informations</option>
+                <option value="DEBUG">Débogage</option>
+              </select>
               <label class="check check-inline"><input id="logs-auto" type="checkbox" checked> Auto</label>
               <button id="logs-refresh" class="btn btn-ghost btn-sm" type="button">
                 <span class="icon" data-icon="refresh"></span>

@@ -625,6 +625,14 @@ input[type="file"]::file-selector-button {
 /* ---------- Torrent list ---------- */
 
 .torrent-list { display: flex; flex-direction: column; }
+.torrent-list-compact .torrent-main { padding-top: 8px; padding-bottom: 8px; align-items: center; }
+.torrent-list-compact .tone { width: 30px; height: 30px; border-radius: 8px; }
+.torrent-list-compact .torrent-body { gap: 3px; }
+.torrent-list-compact .torrent-badges { margin-top: 3px; }
+.torrent-list-compact .progress-row,
+.torrent-list-compact .stage,
+.torrent-list-compact .torrent-meta { display: none; }
+.torrent-list-compact .torrent-error { margin-top: 5px; padding: 6px 9px; }
 .torrent-card { border-bottom: 1px solid var(--border); transition: background 0.15s ease; }
 .torrent-card:last-child { border-bottom: 0; }
 .torrent-card:hover { background: rgba(255, 255, 255, 0.016); }
@@ -1021,6 +1029,19 @@ button.torrent-name:hover { color: var(--accent); }
 .log-time { font-family: var(--mono); color: var(--faint); font-size: 11px; white-space: nowrap; }
 .log-msg { color: var(--text-soft); overflow-wrap: anywhere; font-size: 12.5px; }
 .log-level { justify-self: start; }
+.logs-level-filter { min-width: 150px; }
+.logs-count { color: var(--muted); }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .logs-empty { padding: 36px 18px; text-align: center; color: var(--muted); font-size: 13px; }
 
 /* ---------- Modal ---------- */
