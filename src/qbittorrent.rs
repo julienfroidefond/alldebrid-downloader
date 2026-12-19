@@ -3,8 +3,8 @@ use crate::config::{CategoryConfig, absolutize, constant_time_eq};
 use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::AppState;
-use axum::extract::multipart::MultipartRejection;
-use axum::extract::{ConnectInfo, FromRequestParts, Multipart, Query, State};
+use axum::body::to_bytes;
+use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Multipart, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
@@ -38,6 +38,30 @@ fn summarize_add_input(input: &str) -> String {
         "entrée vide".to_string()
     } else {
         format!("entrée non-magnet ({} caractères)", trimmed.len())
+    }
+}
+
+fn collect_add_text_field(
+    name: &str,
+    text: String,
+    urls: &mut Vec<String>,
+    category: &mut String,
+    tags: &mut String,
+    savepath: &mut String,
+    paused: &mut Option<bool>,
+) {
+    match name {
+        "urls" => urls.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned),
+        ),
+        "category" => *category = text,
+        "tags" => *tags = text,
+        "savepath" => *savepath = text,
+        "paused" | "stopped" => *paused = Some(text == "true" || text == "1"),
+        _ => {}
     }
 }
 
@@ -430,18 +454,7 @@ pub async fn torrents_info(
     Json(Value::Array(values))
 }
 
-pub async fn torrents_add(
-    State(state): State<Arc<AppState>>,
-    multipart: Result<Multipart, MultipartRejection>,
-) -> Response {
-    let mut multipart = match multipart {
-        Ok(multipart) => multipart,
-        Err(error) => {
-            let message = format!("Multipart invalide : {error}");
-            state.log("ERROR", format!("API qBittorrent : {message}"));
-            return (StatusCode::BAD_REQUEST, message).into_response();
-        }
-    };
+pub async fn torrents_add(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let mut urls: Vec<String> = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut category = String::new();
@@ -449,51 +462,104 @@ pub async fn torrents_add(
     let mut savepath = String::new();
     let mut paused: Option<bool> = None;
 
-    loop {
-        match multipart.next_field().await {
-            Ok(Some(field)) => {
-                let name = field.name().unwrap_or("").to_string();
-                let filename = field.file_name().map(|s| s.to_string());
-                let data = match field.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return (StatusCode::BAD_REQUEST, format!("Multipart invalide : {e}"))
-                            .into_response();
-                    }
-                };
-                if filename.is_some() || name == "torrents" || name == "torrents[]" {
-                    if !data.is_empty() {
-                        files.push((
-                            filename.unwrap_or_else(|| "upload.torrent".to_string()),
-                            data.to_vec(),
-                        ));
-                    }
-                    continue;
+    let (parts, body) = request.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_multipart_boundary =
+        content_type.starts_with("multipart/form-data") && content_type.contains("boundary=");
+
+    if has_multipart_boundary {
+        let mut multipart =
+            match Multipart::from_request(Request::from_parts(parts, body), &state).await {
+                Ok(multipart) => multipart,
+                Err(error) => {
+                    let message = format!("Multipart invalide : {error}");
+                    state.log("ERROR", format!("API qBittorrent : {message}"));
+                    return (StatusCode::BAD_REQUEST, message).into_response();
                 }
-                let text = String::from_utf8_lossy(&data).trim().to_string();
-                match name.as_str() {
-                    "urls" => urls.extend(
-                        text.lines()
-                            .map(|l| l.trim().to_string())
-                            .filter(|l| !l.is_empty()),
-                    ),
-                    "category" => category = text,
-                    "tags" => tags = text,
-                    "savepath" => savepath = text,
-                    "paused" | "stopped" => {
-                        paused = Some(text == "true" || text == "1");
+            };
+
+        loop {
+            match multipart.next_field().await {
+                Ok(Some(field)) => {
+                    let name = field.name().unwrap_or("").to_string();
+                    let filename = field.file_name().map(str::to_string);
+                    let data = match field.bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let message = format!("Multipart invalide : {e}");
+                            state.log(
+                                "ERROR",
+                                format!("API qBittorrent : erreur de lecture multipart : {e}"),
+                            );
+                            return (StatusCode::BAD_REQUEST, message).into_response();
+                        }
+                    };
+                    if filename.is_some() || name == "torrents" || name == "torrents[]" {
+                        if !data.is_empty() {
+                            files.push((
+                                filename.unwrap_or_else(|| "upload.torrent".to_string()),
+                                data.to_vec(),
+                            ));
+                        }
+                        continue;
                     }
-                    _ => {}
+                    collect_add_text_field(
+                        &name,
+                        String::from_utf8_lossy(&data).trim().to_string(),
+                        &mut urls,
+                        &mut category,
+                        &mut tags,
+                        &mut savepath,
+                        &mut paused,
+                    );
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    state.log(
+                        "ERROR",
+                        format!("API qBittorrent : erreur de lecture multipart : {e}"),
+                    );
+                    return (StatusCode::BAD_REQUEST, format!("Multipart invalide : {e}"))
+                        .into_response();
                 }
             }
-            Ok(None) => break,
-            Err(e) => {
-                state.log(
-                    "ERROR",
-                    format!("API qBittorrent : erreur de lecture multipart : {e}"),
-                );
-                return (StatusCode::BAD_REQUEST, format!("Multipart invalide : {e}"))
-                    .into_response();
+        }
+    } else {
+        let bytes = match to_bytes(body, 16 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let message = format!("Corps de requête invalide : {error}");
+                state.log("ERROR", format!("API qBittorrent : {message}"));
+                return (StatusCode::BAD_REQUEST, message).into_response();
+            }
+        };
+        if content_type.starts_with("multipart/form-data") {
+            state.log(
+                "WARN",
+                "API qBittorrent : boundary multipart absente, repli vers formulaire URL-encodé",
+            );
+        }
+        let body_text = String::from_utf8_lossy(&bytes);
+        for (name, value) in url::form_urlencoded::parse(body_text.as_bytes()) {
+            collect_add_text_field(
+                &name,
+                value.trim().to_string(),
+                &mut urls,
+                &mut category,
+                &mut tags,
+                &mut savepath,
+                &mut paused,
+            );
+        }
+        if urls.is_empty() && !body_text.contains('=') {
+            let raw = body_text.trim();
+            if !raw.is_empty() {
+                urls.push(raw.to_string());
             }
         }
     }
@@ -1491,7 +1557,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn torrents_add_logs_and_reports_invalid_multipart_boundary() {
+    async fn torrents_add_accepts_sonarr_form_when_multipart_boundary_is_missing() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
         let router = app.router();
@@ -1501,20 +1567,28 @@ mod tests {
             .method("POST")
             .uri("/api/v2/torrents/add")
             .header("cookie", cookie)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(
-                "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A",
-            ))
+            .header("content-type", "multipart/form-data")
+            .body(axum::body::Body::from(format!(
+                "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A{}%26dn%3Dsonarr",
+                "1".repeat(40)
+            )))
             .unwrap();
         let resp = send(&router, req).await;
 
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert!(body_text(resp).await.contains("Multipart invalide"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert!(
+            app.state
+                .torrents
+                .read()
+                .await
+                .contains_key(&"1".repeat(40))
+        );
         let logs = app.state.logs.lock().unwrap();
         assert!(logs.iter().any(|entry| {
             entry
                 .message
-                .contains("API qBittorrent : Multipart invalide")
+                .contains("boundary multipart absente, repli vers formulaire URL-encodé")
         }));
     }
 
