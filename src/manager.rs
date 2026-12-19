@@ -859,10 +859,13 @@ mod tests {
                 .unwrap()
                 .contains_key(&"a".repeat(40))
         );
-        assert_eq!(
+        // The small mock file can complete before this assertion runs on a
+        // fast CI worker. Both states prove that the oldest queued torrent
+        // was selected and started; the completion path is checked below.
+        assert!(matches!(
             app.state.snapshot(&"a".repeat(40)).await.unwrap().state,
-            TorrentState::Downloading
-        );
+            TorrentState::Downloading | TorrentState::Completed
+        ));
         assert_eq!(
             app.state.snapshot(&"b".repeat(40)).await.unwrap().state,
             TorrentState::Queued
@@ -891,12 +894,11 @@ mod tests {
 
         // Le créneau libéré lance le deuxième torrent.
         schedule(&app.state).await;
+        // As above, a fast worker may finish the second download before the
+        // scheduler call returns. Its completed state is equally valid here.
+        let second = app.state.snapshot(&"b".repeat(40)).await.unwrap();
         assert!(
-            app.state
-                .controls
-                .lock()
-                .unwrap()
-                .contains_key(&"b".repeat(40))
+            second.state == TorrentState::Downloading || second.state == TorrentState::Completed
         );
         let mut second_done = false;
         for _ in 0..300 {

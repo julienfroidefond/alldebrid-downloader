@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64};
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -95,11 +96,12 @@ pub struct AppState {
 }
 
 fn format_ts(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|d| {
-            d.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
+    let format = time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+    OffsetDateTime::from_unix_timestamp(ts)
+        .ok()
+        .and_then(|d| {
+            let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+            d.to_offset(offset).format(&format).ok()
         })
         .unwrap_or_else(|| ts.to_string())
 }

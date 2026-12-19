@@ -10,7 +10,7 @@ Reference for the GitHub Actions pipelines (same conventions as `stripstream-lib
 | `dependabot-automerge.yml` | Dependabot pull requests | merges patch/minor, non-0.x-minor and digest-only image bumps |
 | `deploy.yml` | push to `main`, manual | change detection, version bump + tag, image build/push to Docker Hub |
 | `codeql.yml` | push to `main`, weekly | CodeQL analysis per language, path-filtered |
-| `security.yml` | weekly cron, manual | Trivy scan of the published image (fixable CRITICAL/HIGH) |
+| `security.yml` | pull request, push to `main`, weekly cron, manual | `cargo audit` gate plus Trivy scan of the published image (fixable CRITICAL/HIGH) |
 
 The merge to `main` is deliberately **not re-validated**, so `Rust (fmt · clippy · test)`
 must stay a **required** check on the protected branch (ruleset « Protect main »).

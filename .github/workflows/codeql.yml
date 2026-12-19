@@ -5,6 +5,7 @@ name: CodeQL
 # by the regular CI without waiting for CodeQL.
 
 on:
+  pull_request:
   push:
     branches: [main]
   schedule:
