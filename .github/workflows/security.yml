@@ -1,14 +1,17 @@
 name: Security scan
 
-# Scans the published image with Trivy, once a week and on demand. Only
-# *fixable* findings fail the job: packages flagged without a fixed version
-# cannot be acted on until the base image is rebuilt upstream.
+# Audits Rust dependencies on every pull request and push to main. It also
+# scans the published image with Trivy once a week and on demand. Only
+# *fixable* image findings fail the Trivy job: packages flagged without a
+# fixed version cannot be acted on until the base image is rebuilt upstream.
 #
-# This is a drift detector, not a PR gate. When it turns red, either rebuild
-# the image (`workflow_dispatch` on deploy.yml) or bump the base image /
-# dependency it points at.
+# The Cargo audit job is the PR security gate. The image scan remains a
+# scheduled drift detector because pull requests do not publish images.
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   schedule:
     # Monday 05:00 UTC, before the working week.
     - cron: "0 5 * * 1"
@@ -18,8 +21,22 @@ permissions:
   contents: read
 
 jobs:
+  cargo-audit:
+    name: Cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit Rust dependencies
+        run: cargo audit
+
   scan:
     name: alldebrid-downloader
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Scan julienfroidefond32/alldebrid-downloader:latest
