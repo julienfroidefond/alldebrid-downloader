@@ -1616,3 +1616,69 @@ input:focus, select:focus, textarea:focus {
   .stat { min-height: 112px; }
   .stat-value { font-size: 23px; }
 }
+
+/* ---------- Motion direction ---------- */
+
+.view-stage {
+  animation: view-stage-enter 0.42s var(--ease-out) both;
+  transform-origin: 50% 0;
+}
+@keyframes view-stage-enter {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.topbar-actions .btn-icon .icon { transition: transform 0.5s var(--ease-out); }
+.topbar-actions .btn-icon:hover .icon { transform: rotate(135deg); }
+.topbar-actions .btn-icon:active .icon { transform: rotate(270deg) scale(0.9); transition-duration: 0.18s; }
+
+.panel, .card, .chart-card {
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.25s var(--ease-out);
+}
+.panel:hover, .chart-card:hover { border-color: rgba(139, 165, 201, 0.25); }
+.card:hover { transform: translateY(-2px); }
+
+.stats > .stat:nth-child(1), .stats-summary > .stat:nth-child(1) { animation-delay: 50ms; }
+.stats > .stat:nth-child(2), .stats-summary > .stat:nth-child(2) { animation-delay: 90ms; }
+.stats > .stat:nth-child(3), .stats-summary > .stat:nth-child(3) { animation-delay: 130ms; }
+.stats > .stat:nth-child(4), .stats-summary > .stat:nth-child(4) { animation-delay: 170ms; }
+.stats > .stat:nth-child(5) { animation-delay: 210ms; }
+
+.stats > .stat, .stats-summary > .stat, .chart-card, .settings-grid > .card {
+  animation: card-enter 0.48s var(--ease-out) both;
+}
+
+.torrent-card.expanded .torrent-details {
+  animation: detail-open 0.3s var(--ease-out) both;
+  transform-origin: top center;
+}
+@keyframes detail-open {
+  from { opacity: 0; transform: translateY(-6px) scaleY(0.96); }
+  to { opacity: 1; transform: translateY(0) scaleY(1); }
+}
+
+.modal-card { animation: modal-enter 0.32s var(--ease-out) both; }
+@keyframes modal-enter {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.toast { animation: toast-in 0.38s var(--ease-out) both; }
+.toast .icon { animation: toast-icon 0.42s var(--ease-out) 80ms both; }
+@keyframes toast-icon {
+  from { opacity: 0; transform: scale(0.6) rotate(-18deg); }
+  to { opacity: 1; transform: scale(1) rotate(0); }
+}
+
+.empty-state .empty-icon { animation: empty-breathe 3s ease-in-out infinite; }
+@keyframes empty-breathe {
+  0%, 100% { transform: translateY(0); box-shadow: 0 0 0 rgba(255, 149, 82, 0); }
+  50% { transform: translateY(-3px); box-shadow: 0 12px 30px rgba(255, 149, 82, 0.08); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view-stage, .stats > .stat, .stats-summary > .stat, .chart-card, .settings-grid > .card,
+  .torrent-card.expanded .torrent-details, .modal-card, .toast, .toast .icon, .empty-state .empty-icon {
+    animation: none !important;
+  }
+}

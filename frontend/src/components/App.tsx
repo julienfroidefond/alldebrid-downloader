@@ -191,22 +191,24 @@ export function App() {
             </button>
           </div>
         </header>
-        {view === "torrents" && dashboard && (
-          <TorrentView
-            dashboard={dashboard}
-            onReload={loadDashboard}
-            onToast={notify}
-          />
-        )}
-        {view === "stats" && <StatsView />}
-        {view === "settings" && settings && (
-          <SettingsView
-            settings={settings}
-            reload={loadSettings}
-            onToast={notify}
-          />
-        )}
-        {view === "logs" && <LogsView logs={logs} reload={loadLogs} />}
+        <div className="view-stage" key={view}>
+          {view === "torrents" && dashboard && (
+            <TorrentView
+              dashboard={dashboard}
+              onReload={loadDashboard}
+              onToast={notify}
+            />
+          )}
+          {view === "stats" && <StatsView />}
+          {view === "settings" && settings && (
+            <SettingsView
+              settings={settings}
+              reload={loadSettings}
+              onToast={notify}
+            />
+          )}
+          {view === "logs" && <LogsView logs={logs} reload={loadLogs} />}
+        </div>
       </main>
       {toast && (
         <div className="toasts">
