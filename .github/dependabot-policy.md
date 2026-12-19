@@ -57,6 +57,5 @@ relance l'attente.
 | `AUTOMERGE_TOKEN` | PAT fine-grained `Contents: write` + `Pull requests: write` pour merger les PR Dependabot et déclencher `deploy.yml`. |
 | `DEPLOY_KEY` | Clé de déploiement SSH (écriture) déclarée comme bypass actor du ruleset « Protect main », utilisée par `deploy.yml` pour pousser le commit de bump de version et le tag. |
 | `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` | Identifiants Docker Hub (token avec écriture) pour pousser `julienfroidefond32/alldebrid-downloader`. |
-| `OPENCODE_API_KEY` | Optionnel, pour le workflow `opencode.yml`. |
 
 Les Dependabot alerts, security updates et le secret scanning sont activés côté repo.
