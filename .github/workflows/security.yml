@@ -1,0 +1,32 @@
+name: Security scan
+
+# Scans the published image with Trivy, once a week and on demand. Only
+# *fixable* findings fail the job: packages flagged without a fixed version
+# cannot be acted on until the base image is rebuilt upstream.
+#
+# This is a drift detector, not a PR gate. When it turns red, either rebuild
+# the image (`workflow_dispatch` on deploy.yml) or bump the base image /
+# dependency it points at.
+
+on:
+  schedule:
+    # Monday 05:00 UTC, before the working week.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: alldebrid-downloader
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan julienfroidefond32/alldebrid-downloader:latest
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: docker.io/julienfroidefond32/alldebrid-downloader:latest
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table

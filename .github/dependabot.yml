@@ -1,0 +1,84 @@
+# Dependabot — même politique que stripstream-librarian.
+#
+#   - majeurs : jamais groupés → une PR par paquet, traitement manuel.
+#   - mineurs pré-1.0 des dépendances directes : hors groupe eux aussi → une PR
+#     individuelle (donc visible) par bump 0.x → 0.y, jamais noyée dans un lot.
+#   - autres non-majeurs : groupés par écosystème pour limiter le nombre de PR.
+#   - auto-merge : les patchs et mineurs (hors `0.x → 0.y`) et les bumps de
+#     digest d'image sont mergés automatiquement quand le check requis passe,
+#     via `.github/workflows/dependabot-automerge.yml`.
+#
+# Les dépendances directes en 0.x sont listées dans `exclude-patterns` : penser
+# à ajouter toute nouvelle dépendance directe pré-1.0 à cette liste.
+#
+# Les Dependabot alerts et security updates sont activés côté repo.
+version: 2
+updates:
+  # ---------------------------------------------------------------- Rust
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "05:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 10
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "chore(deps)"
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    groups:
+      rust-non-major:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        exclude-patterns:
+          # Dépendances directes pré-1.0 : un mineur 0.x → 0.y casse l'API
+          # (Cargo traite le mineur d'une 0.x comme un majeur). Hors groupe →
+          # une PR dédiée, à traiter manuellement.
+          - "argon2"
+          - "axum"
+          - "base64"
+          - "chrono"
+          - "futures-util"
+          - "reqwest"
+          - "tokio-util"
+          - "tower"
+
+  # -------------------------------------------------------- GitHub Actions
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "05:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "chore(ci)"
+    cooldown:
+      default-days: 3
+    groups:
+      ci-non-major:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # --------------------------------------------- Dockerfile (images FROM)
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "05:00"
+      timezone: "Europe/Paris"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    commit-message:
+      prefix: "chore(deps)"
+    cooldown:
+      default-days: 3
+    groups:
+      # Non-majeurs seulement : un majeur d'image de base part en PR
+      # individuelle.
+      docker-images:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

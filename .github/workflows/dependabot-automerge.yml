@@ -1,0 +1,148 @@
+name: Dependabot auto-merge
+
+# Merges Dependabot pull requests that match the update policy
+# (.github/dependabot-policy.md): patch and minor bumps only, never a
+# `0.x -> 0.y` bump (breaking by Cargo convention, treated as a major), and
+# digest-only image bumps. Majors always stay open for manual review.
+#
+# The decision lives in `.github/scripts/dependabot-eligibility.jq`, tested by
+# `.github/scripts/dependabot-eligibility.test.sh` in `ci.yml`.
+#
+# `pull_request_target` runs the workflow from the BASE branch, so no code from
+# the PR is checked out or executed. The checkout is pinned to the base commit.
+# The job is restricted to `dependabot[bot]`.
+#
+# A PAT (`AUTOMERGE_TOKEN`) is used instead of `GITHUB_TOKEN`: a merge with the
+# repository token does not trigger `push` workflows, so `deploy.yml` (version
+# bump, image build/push) would never run with `main` moving ahead.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    steps:
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Checkout the base branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Check the update policy
+        id: policy
+        env:
+          DEPENDENCIES: ${{ steps.meta.outputs.updated-dependencies-json }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # A digest bump is only recognised from the diff, so the file list is
+          # fetched for the docker ecosystems only (`updateType` is empty there).
+          files='[]'
+          if jq -e '
+            any(.[];
+              ((.updateType // "") == "")
+              and ((.packageEcosystem // "") | startswith("docker")))
+          ' <<<"$DEPENDENCIES" >/dev/null; then
+            files=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate)
+          fi
+
+          decision=$(jq -n --argjson deps "$DEPENDENCIES" --argjson files "$files" \
+            -f .github/scripts/dependabot-eligibility.jq)
+          echo "decision: $decision"
+
+          echo "eligible=$(jq -r .eligible <<<"$decision")" >> "$GITHUB_OUTPUT"
+          echo "reason=$(jq -r .reason <<<"$decision")" >> "$GITHUB_OUTPUT"
+
+      - name: Merge once the required checks are green
+        if: steps.policy.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::the AUTOMERGE_TOKEN secret is missing. Create a fine-grained PAT (Contents: write, Pull requests: write) and add it as a repository secret, otherwise a merge would not trigger deploy.yml."
+            exit 1
+          fi
+
+          # Required check of the "Protect main" ruleset.
+          required='["Rust (fmt · clippy · test)"]'
+
+          for attempt in $(seq 1 120); do
+            rollup=$(gh pr view "$PR_URL" --json statusCheckRollup)
+            verdict=$(jq -r --argjson required "$required" '
+              [ $required[] as $name
+                | ([.statusCheckRollup[] | select(.name == $name)] | last) as $check
+                | if $check == null then "pending"
+                  elif (["SUCCESS", "SKIPPED", "NEUTRAL"] | index($check.conclusion // "")) then "ok"
+                  elif (["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"] | index($check.conclusion // "")) then "failed"
+                  else "pending" end
+              ] as $states
+              | if ($states | index("failed")) then "failed"
+                elif ($states | all(. == "ok")) then "ready"
+                else "pending" end
+            ' <<<"$rollup")
+
+            echo "attempt ${attempt}: ${verdict} (${required})"
+            case "$verdict" in
+              ready)
+                # A bot push stays BLOCKED until one approval exists when the
+                # ruleset requires extra approval for unattributed changes.
+                gh pr review --approve "$PR_URL" \
+                  --body "CI verte (Rust) : merge automatique." \
+                  || echo "already approved, continuing"
+
+                for _ in $(seq 1 20); do
+                  merge_state=$(gh pr view "$PR_URL" --json mergeStateStatus -q .mergeStateStatus)
+                  if [ "$merge_state" != "BLOCKED" ] && [ "$merge_state" != "UNKNOWN" ]; then
+                    break
+                  fi
+                  sleep 6
+                done
+
+                for attempt in 1 2 3; do
+                  if gh pr merge --squash --delete-branch "$PR_URL"; then
+                    exit 0
+                  fi
+                  echo "merge attempt ${attempt} failed, retrying in 15s"
+                  sleep 15
+                done
+                echo "::error::could not merge the pull request"
+                exit 1
+                ;;
+              failed)
+                echo "::error::a required check failed, not merging"
+                exit 1
+                ;;
+            esac
+            sleep 30
+          done
+
+          echo "::error::required checks still not green after 60 minutes, giving up"
+          exit 1
+
+      - name: Report decision
+        if: steps.policy.outputs.eligible != 'true'
+        run: |
+          echo "::notice::not auto-merged: ${{ steps.policy.outputs.reason }}"

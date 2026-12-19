@@ -1,0 +1,201 @@
+name: Build & Push
+
+# Builds and pushes the Docker image on GitHub-hosted runners.
+#
+# Versioning (same scheme as stripstream-librarian): whenever a push to `main`
+# changes the application (or a manual run asks for it), the workflow bumps the
+# package version (patch by default), commits `chore: bump version to X`, tags
+# `vX`, pushes the commit and tag back to `main`, then builds and pushes the
+# image under `latest` and `X`.
+#
+# The push uses the SSH `DEPLOY_KEY` when configured (a write deploy key that is
+# a bypass actor of the "Protect main" ruleset); otherwise it falls back to the
+# workflow token (requires `contents: write` and no blocking ruleset).
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump applied before building (default: patch)"
+        required: false
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - none
+
+env:
+  REGISTRY: docker.io
+  OWNER: julienfroidefond32
+  IMAGE: alldebrid-downloader
+  PLATFORMS: linux/amd64
+
+permissions:
+  contents: write
+
+# Serialise runs so two pushes cannot race on the version number.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    # Skip the run triggered by the version-bump commit itself.
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: bump version to') }}"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required secrets
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets are required before the first build/push."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+
+      - name: Detect changes
+        id: detect
+        run: |
+          set -euo pipefail
+          v=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          echo "current=$v" >> "$GITHUB_OUTPUT"
+          echo "Detected version: $v"
+
+          build_all=false
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
+            || ! git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            build_all=true
+          fi
+
+          if [ "$build_all" = true ]; then
+            changed="ALL FILES"
+          else
+            changed=$(git diff --name-only HEAD~1 HEAD)
+          fi
+          echo "Changed files:"
+          echo "$changed"
+
+          if [ "$build_all" = true ] \
+            || echo "$changed" | grep -qE '^(src/|assets/|Cargo\.toml$|Cargo\.lock$|Dockerfile$|\.dockerignore$|\.github/workflows/deploy\.yml$)'; then
+            build=true
+          else
+            build=false
+          fi
+
+          echo "BUILD=$build" >> "$GITHUB_ENV"
+          if [ "$build" = true ]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "No relevant change — image build skipped."
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.detect.outputs.any == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Bump version
+        if: steps.detect.outputs.any == 'true'
+        id: bump
+        env:
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          # Use the SSH deploy key (ruleset bypass actor) when present; the
+          # checkout's persisted HTTPS token is kept otherwise.
+          if [ -n "${DEPLOY_KEY:-}" ]; then
+            git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+          fi
+          current='${{ steps.detect.outputs.current }}'
+          bump='${{ inputs.bump }}'
+          [ -z "$bump" ] && bump=patch
+
+          if [ "$bump" = 'none' ]; then
+            echo "No version bump (bump=none)"
+            echo "VERSION=$current" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # `main` may already carry a version this run knows nothing about: on a
+          # re-run the checkout is the original pre-bump commit. Reuse the
+          # version that `main` actually has instead of bumping twice.
+          main_version=$(git show origin/main:Cargo.toml 2>/dev/null | sed -n 's/^version = "\(.*\)"/\1/p' | head -1 || true)
+          if [ -n "$main_version" ] && [ "$main_version" != "$current" ]; then
+            echo "main is already bumped ($current → $main_version) — reusing"
+            echo "VERSION=$main_version" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          IFS='.' read -r major minor patch <<< "$current"
+          case "$bump" in
+            major) new="$((major + 1)).0.0" ;;
+            minor) new="$major.$((minor + 1)).0" ;;
+            *)     new="$major.$minor.$((patch + 1))" ;;
+          esac
+
+          # Never reuse a tag that exists without its commit on main.
+          IFS='.' read -r new_major new_minor new_patch <<< "$new"
+          while git ls-remote --exit-code --tags origin "v$new" >/dev/null 2>&1; do
+            echo "::warning::v$new is tagged but absent from main — trying the next patch"
+            new_patch=$((new_patch + 1))
+            new="$new_major.$new_minor.$new_patch"
+          done
+
+          echo "Version: $current → $new ($bump)"
+          sed -i "s/^version = \"$current\"/version = \"$new\"/" Cargo.toml
+          if command -v cargo >/dev/null 2>&1; then
+            cargo update -p alldebrid-downloader >/dev/null 2>&1 || true
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "chore: bump version to $new"
+          git tag "v$new"
+
+          # Push the commit first; a tag must never exist without its commit.
+          git push origin HEAD:main
+          git push origin "v$new"
+
+          echo "VERSION=$new" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        if: steps.detect.outputs.any == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to DockerHub
+        if: steps.detect.outputs.any == 'true'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & push image
+        if: steps.detect.outputs.any == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          # Always re-resolve the movable base tags (rust:1-bookworm,
+          # debian:bookworm-slim): a cached base is how fixed CVEs silently stay.
+          pull: true
+          context: .
+          file: Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          build-args: APT_CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:latest
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:${{ env.VERSION }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.IMAGE }}:buildcache,mode=max

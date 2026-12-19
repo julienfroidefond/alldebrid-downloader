@@ -1,0 +1,640 @@
+use crate::alldebrid::{AdPin, AdUserInfo, AllDebrid};
+use crate::config::Config;
+use crate::model::{FileStatus, Torrent, TorrentState, now};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LogEntry {
+    pub ts: i64,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Clone)]
+pub struct DownloadControl {
+    pub id: Uuid,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LoginAttempt {
+    pub failures: u32,
+    pub first_failure_at: i64,
+    pub locked_until: i64,
+}
+
+const LOGIN_WINDOW_SECS: i64 = 600;
+const LOGIN_MAX_FAILURES: u32 = 5;
+const LOGIN_LOCK_BASE_SECS: i64 = 60;
+const LOGIN_LOCK_MAX_SECS: i64 = 900;
+
+fn sanitize_log_message(message: &str) -> String {
+    let cleaned: String = message
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.chars().count() > 2000 {
+        let mut out: String = cleaned.chars().take(2000).collect();
+        out.push('…');
+        out
+    } else {
+        cleaned
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedState {
+    #[serde(default)]
+    torrents: Vec<Torrent>,
+}
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub state_path: PathBuf,
+    pub config: RwLock<Config>,
+    pub torrents: RwLock<HashMap<String, Torrent>>,
+    pub logs: Mutex<VecDeque<LogEntry>>,
+    pub sessions: RwLock<HashMap<String, i64>>,
+    pub controls: Mutex<HashMap<String, DownloadControl>>,
+    pub alldebrid_user: RwLock<Option<AdUserInfo>>,
+    pub alldebrid_user_error: RwLock<Option<String>>,
+    pub pin_pending: RwLock<Option<AdPin>>,
+    pub notify: Notify,
+    pub rid: AtomicU64,
+    #[allow(dead_code)]
+    pub started_at: i64,
+    pub http: Client,
+    pub api_base: String,
+    /// Autorise le téléchargement d'URL .torrent vers des adresses privées
+    /// (uniquement activé dans les tests ; toujours false en production).
+    pub allow_private_url_fetch: AtomicBool,
+    pub last_ad_error: Mutex<Option<String>>,
+    pub login_attempts: Mutex<HashMap<String, LoginAttempt>>,
+    save_lock: tokio::sync::Mutex<()>,
+}
+
+fn format_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| ts.to_string())
+}
+
+impl AppState {
+    pub async fn new(
+        data_dir: PathBuf,
+        config_path: PathBuf,
+        state_path: PathBuf,
+        config: Config,
+        http: Client,
+        api_base: String,
+    ) -> Self {
+        let _ = tokio::fs::create_dir_all(&data_dir).await;
+        let mut torrents: HashMap<String, Torrent> = HashMap::new();
+        if let Ok(text) = tokio::fs::read_to_string(&state_path).await {
+            match serde_json::from_str::<PersistedState>(&text) {
+                Ok(persisted) => {
+                    for mut t in persisted.torrents {
+                        if t.uid.is_empty() {
+                            t.uid = Uuid::new_v4().to_string();
+                        }
+                        // Un téléchargement interrompu par l'arrêt du serveur repart en file.
+                        if t.state == TorrentState::Downloading {
+                            t.state = if t.paused {
+                                TorrentState::Paused
+                            } else {
+                                TorrentState::Queued
+                            };
+                        }
+                        t.dlspeed = 0;
+                        for f in &mut t.files {
+                            if f.status == FileStatus::Downloading {
+                                f.status = FileStatus::Pending;
+                            }
+                        }
+                        if !t.hash.is_empty() {
+                            torrents.insert(t.hash.clone(), t);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[state] fichier d'état invalide: {e}"),
+            }
+        }
+        Self {
+            data_dir,
+            config_path,
+            state_path,
+            config: RwLock::new(config),
+            torrents: RwLock::new(torrents),
+            logs: Mutex::new(VecDeque::new()),
+            sessions: RwLock::new(HashMap::new()),
+            controls: Mutex::new(HashMap::new()),
+            alldebrid_user: RwLock::new(None),
+            alldebrid_user_error: RwLock::new(None),
+            pin_pending: RwLock::new(None),
+            notify: Notify::new(),
+            rid: AtomicU64::new(0),
+            started_at: now(),
+            http,
+            api_base,
+            allow_private_url_fetch: AtomicBool::new(false),
+            last_ad_error: Mutex::new(None),
+            login_attempts: Mutex::new(HashMap::new()),
+            save_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Retourne le nombre de secondes avant autorisation de nouvelle tentative,
+    /// si la clé (ip + utilisateur) est temporairement bloquée.
+    pub fn login_retry_after(&self, key: &str) -> Option<i64> {
+        let mut attempts = self.login_attempts.lock().unwrap();
+        let now_ts = now();
+        let entry = attempts.get(key)?;
+        if entry.locked_until > now_ts {
+            Some(entry.locked_until - now_ts)
+        } else {
+            if entry.locked_until != 0 {
+                attempts.remove(key);
+            }
+            None
+        }
+    }
+
+    /// Enregistre un échec de connexion et applique un verrouillage progressif.
+    pub fn record_login_failure(&self, key: &str) {
+        let mut attempts = self.login_attempts.lock().unwrap();
+        let now_ts = now();
+        if attempts.len() > 1024 {
+            attempts.retain(|_, a| now_ts - a.first_failure_at < 3600);
+        }
+        let entry = attempts.entry(key.to_string()).or_default();
+        if entry.locked_until != 0 && entry.locked_until <= now_ts {
+            *entry = LoginAttempt::default();
+        }
+        if entry.first_failure_at == 0 || now_ts - entry.first_failure_at > LOGIN_WINDOW_SECS {
+            entry.failures = 0;
+            entry.first_failure_at = now_ts;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= LOGIN_MAX_FAILURES {
+            let extra = (entry.failures - LOGIN_MAX_FAILURES).min(4);
+            let lock = (LOGIN_LOCK_BASE_SECS << extra).min(LOGIN_LOCK_MAX_SECS);
+            entry.locked_until = now_ts + lock;
+        }
+    }
+
+    pub fn record_login_success(&self, key: &str) {
+        self.login_attempts.lock().unwrap().remove(key);
+    }
+
+    pub fn alldebrid(&self, token: impl Into<String>) -> AllDebrid {
+        AllDebrid::with_base(self.http.clone(), token, self.api_base.clone())
+    }
+
+    pub fn log(&self, level: &str, message: impl Into<String>) {
+        let message = sanitize_log_message(&message.into());
+        let ts = now();
+        eprintln!("{} [{}] {}", format_ts(ts), level, message);
+        if let Ok(mut logs) = self.logs.lock() {
+            logs.push_back(LogEntry {
+                ts,
+                level: level.to_string(),
+                message,
+            });
+            while logs.len() > 500 {
+                logs.pop_front();
+            }
+        }
+    }
+
+    pub fn log_once_ad_error(&self, err: &str) {
+        let mut last = self.last_ad_error.lock().unwrap();
+        if last.as_deref() != Some(err) {
+            *last = Some(err.to_string());
+            drop(last);
+            self.log("WARN", format!("AllDebrid: {err}"));
+        }
+    }
+
+    pub fn clear_ad_error(&self) {
+        *self.last_ad_error.lock().unwrap() = None;
+    }
+
+    pub async fn save(&self) {
+        let _guard = self.save_lock.lock().await;
+        let torrents: Vec<Torrent> = {
+            let map = self.torrents.read().await;
+            map.values().cloned().collect()
+        };
+        let persisted = PersistedState { torrents };
+        match serde_json::to_vec_pretty(&persisted) {
+            Ok(data) => {
+                let tmp = self.state_path.with_extension("json.tmp");
+                if let Some(parent) = self.state_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                if let Err(e) = tokio::fs::write(&tmp, data).await {
+                    eprintln!("[state] écriture temporaire impossible: {e}");
+                    return;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                if let Err(e) = tokio::fs::rename(&tmp, &self.state_path).await {
+                    eprintln!("[state] sauvegarde impossible: {e}");
+                }
+            }
+            Err(e) => eprintln!("[state] sérialisation impossible: {e}"),
+        }
+    }
+
+    pub async fn save_config(&self) {
+        let cfg = self.config.read().await.clone();
+        if let Err(e) = cfg.save(&self.config_path) {
+            self.log(
+                "ERROR",
+                format!("Sauvegarde de la configuration impossible: {e}"),
+            );
+        }
+    }
+
+    pub fn notify_worker(&self) {
+        self.notify.notify_one();
+    }
+
+    pub async fn create_session(&self) -> String {
+        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let expires = now() + 30 * 24 * 3600;
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, exp| *exp > now());
+        sessions.insert(token.clone(), expires);
+        token
+    }
+
+    pub async fn is_session_valid(&self, token: &str) -> bool {
+        let mut sessions = self.sessions.write().await;
+        match sessions.get(token) {
+            Some(exp) if *exp > now() => true,
+            Some(_) => {
+                sessions.remove(token);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub async fn drop_session(&self, token: &str) {
+        self.sessions.write().await.remove(token);
+    }
+
+    pub async fn snapshot(&self, hash: &str) -> Option<Torrent> {
+        self.torrents.read().await.get(hash).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{FileStatus, Torrent, TorrentState};
+    use crate::test_support::{MockAd, TempDir};
+
+    fn test_config() -> Config {
+        let mut c = Config::default();
+        c.alldebrid_token = "test-token".to_string();
+        c
+    }
+
+    async fn make_state(dir: &TempDir, cfg: Config, base: &str) -> AppState {
+        let http = reqwest::Client::builder()
+            .user_agent("state-test")
+            .build()
+            .unwrap();
+        AppState::new(
+            dir.path.clone(),
+            dir.child("config.json"),
+            dir.child("torrents.json"),
+            cfg,
+            http,
+            base.to_string(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn new_loads_persisted_torrents_and_normalizes_running_states() {
+        let dir = TempDir::new();
+        let mut t1 = Torrent::default();
+        t1.uid = String::new();
+        t1.hash = "a".repeat(40);
+        t1.name = "downloading".into();
+        t1.state = TorrentState::Downloading;
+        t1.dlspeed = 1234;
+        t1.files = vec![crate::model::TorrentFile {
+            name: "f.mkv".into(),
+            rel_path: "f.mkv".into(),
+            status: FileStatus::Downloading,
+            ..Default::default()
+        }];
+        t1.paused = false;
+
+        let mut t2 = Torrent::default();
+        t2.uid = "uid-2".into();
+        t2.hash = "b".repeat(40);
+        t2.state = TorrentState::Downloading;
+        t2.paused = true;
+
+        let mut t3 = Torrent::default();
+        t3.uid = "uid-3".into();
+        t3.hash = "c".repeat(40);
+        t3.state = TorrentState::Completed;
+
+        let mut t4 = Torrent::default();
+        t4.uid = "uid-4".into();
+        t4.hash = String::new();
+        t4.state = TorrentState::Queued;
+
+        let raw = serde_json::json!({"torrents": [t1, t2, t3, t4]});
+        std::fs::write(
+            dir.child("torrents.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        let map = state.torrents.read().await;
+        assert_eq!(map.len(), 3);
+
+        let a = map.get(&"a".repeat(40)).unwrap();
+        assert_eq!(a.state, TorrentState::Queued);
+        assert_eq!(a.dlspeed, 0);
+        assert!(!a.uid.is_empty());
+        assert_eq!(a.files[0].status, FileStatus::Pending);
+
+        let b = map.get(&"b".repeat(40)).unwrap();
+        assert_eq!(b.state, TorrentState::Paused);
+        assert_eq!(b.uid, "uid-2");
+
+        let c = map.get(&"c".repeat(40)).unwrap();
+        assert_eq!(c.state, TorrentState::Completed);
+    }
+
+    #[tokio::test]
+    async fn new_ignores_invalid_state_file() {
+        let dir = TempDir::new();
+        std::fs::write(dir.child("torrents.json"), b"not json").unwrap();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        assert!(state.torrents.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_and_reload_roundtrip() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        let mut t = Torrent::default();
+        t.uid = "uid-save".into();
+        t.hash = "d".repeat(40);
+        t.name = "saved".into();
+        t.state = TorrentState::Downloading;
+        t.size = 100;
+        t.downloaded = 50;
+        state.torrents.write().await.insert(t.hash.clone(), t);
+        state.save().await;
+
+        assert!(dir.child("torrents.json").exists());
+        assert!(!dir.child("torrents.json.tmp").exists());
+
+        let raw = std::fs::read_to_string(dir.child("torrents.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["torrents"].as_array().unwrap().len(), 1);
+
+        let reloaded = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        let map = reloaded.torrents.read().await;
+        let t = map.get(&"d".repeat(40)).unwrap();
+        assert_eq!(t.name, "saved");
+        assert_eq!(t.state, TorrentState::Queued);
+        assert_eq!(t.downloaded, 50);
+    }
+
+    #[tokio::test]
+    async fn snapshot_returns_clone_or_none() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        assert!(state.snapshot("missing").await.is_none());
+        let mut t = Torrent::default();
+        t.uid = "u".into();
+        t.hash = "e".repeat(40);
+        t.name = "snap".into();
+        state.torrents.write().await.insert(t.hash.clone(), t);
+        let snap = state.snapshot(&"e".repeat(40)).await.unwrap();
+        assert_eq!(snap.name, "snap");
+    }
+
+    #[tokio::test]
+    async fn logs_are_capped_and_ad_errors_are_deduplicated() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        for i in 0..510 {
+            state.log("INFO", format!("message {i}"));
+        }
+        {
+            let logs = state.logs.lock().unwrap();
+            assert_eq!(logs.len(), 500);
+            assert_eq!(logs.front().unwrap().message, "message 10");
+            assert_eq!(logs.back().unwrap().message, "message 509");
+        }
+
+        state.log_once_ad_error("même erreur");
+        state.log_once_ad_error("même erreur");
+        state.log_once_ad_error("autre erreur");
+        let errs: Vec<String> = state
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.level == "WARN")
+            .map(|l| l.message.clone())
+            .collect();
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("même erreur"));
+        assert!(errs[1].contains("autre erreur"));
+
+        state.clear_ad_error();
+        state.log_once_ad_error("même erreur");
+        let warns = state
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.level == "WARN")
+            .count();
+        assert_eq!(warns, 3);
+    }
+
+    #[tokio::test]
+    async fn sessions_create_validate_and_expire() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        assert!(!state.is_session_valid("nope").await);
+
+        let token = state.create_session().await;
+        assert!(state.is_session_valid(&token).await);
+        state.drop_session(&token).await;
+        assert!(!state.is_session_valid(&token).await);
+
+        // Session expirée : refusée puis nettoyée.
+        state
+            .sessions
+            .write()
+            .await
+            .insert("old".into(), now() - 10);
+        assert!(!state.is_session_valid("old").await);
+        assert!(!state.sessions.read().await.contains_key("old"));
+        assert!(state.sessions.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_config_persists_current_configuration() {
+        let dir = TempDir::new();
+        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
+        state.config.write().await.listen_port = 4321;
+        state.save_config().await;
+        let loaded = Config::load(&dir.child("config.json"));
+        assert_eq!(loaded.listen_port, 4321);
+        assert_eq!(loaded.alldebrid_token, "test-token");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alldebrid_helper_uses_injected_base_url() {
+        let mock = MockAd::start().await;
+        let dir = TempDir::new();
+        let mut cfg = test_config();
+        cfg.default_save_path = dir.child("dl").to_string_lossy().to_string();
+        let state = make_state(&dir, cfg, &mock.base).await;
+        let user = state.alldebrid("test-token").user().await.unwrap();
+        assert_eq!(user.username, "mockuser");
+        assert!(user.is_premium);
+        assert_eq!(mock.with_inner(|s| s.user_calls), 1);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::test_support::TempDir;
+
+    async fn make_state(dir: &TempDir) -> AppState {
+        let mut cfg = Config::default();
+        cfg.default_save_path = dir.child("dl").to_string_lossy().to_string();
+        AppState::new(
+            dir.path.clone(),
+            dir.child("config.json"),
+            dir.child("torrents.json"),
+            cfg,
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".into(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn login_attempts_lock_progressively_and_reset() {
+        let dir = TempDir::new();
+        let state = make_state(&dir).await;
+        let key = "1.2.3.4|admin";
+        assert!(state.login_retry_after(key).is_none());
+
+        for _ in 0..4 {
+            state.record_login_failure(key);
+            assert!(state.login_retry_after(key).is_none());
+        }
+        state.record_login_failure(key);
+        let first = state.login_retry_after(key).unwrap();
+        assert!(first > 0 && first <= 60);
+        state.record_login_failure(key);
+        let second = state.login_retry_after(key).unwrap();
+        assert!(
+            second >= 120,
+            "verrouillage progressif attendu, got {second}"
+        );
+
+        // Une autre clé (IP) n'est pas affectée.
+        state.record_login_failure("5.6.7.8|admin");
+        assert!(state.login_retry_after("5.6.7.8|admin").is_none());
+
+        // Succès : réinitialisation.
+        state.record_login_success(key);
+        assert!(state.login_retry_after(key).is_none());
+
+        // Verrouillage expiré : nettoyé automatiquement.
+        for _ in 0..5 {
+            state.record_login_failure(key);
+        }
+        assert!(state.login_retry_after(key).is_some());
+        {
+            let mut attempts = state.login_attempts.lock().unwrap();
+            let entry = attempts.get_mut(key).unwrap();
+            entry.locked_until = now() - 1;
+        }
+        assert!(state.login_retry_after(key).is_none());
+        assert!(!state.login_attempts.lock().unwrap().contains_key(key));
+
+        // Fenêtre expirée : les échecs repartent de zéro.
+        let key2 = "9.9.9.9|admin";
+        for _ in 0..4 {
+            state.record_login_failure(key2);
+        }
+        {
+            let mut attempts = state.login_attempts.lock().unwrap();
+            attempts.get_mut(key2).unwrap().first_failure_at = now() - LOGIN_WINDOW_SECS - 10;
+        }
+        state.record_login_failure(key2);
+        assert!(state.login_retry_after(key2).is_none());
+        assert_eq!(state.login_attempts.lock().unwrap()[key2].failures, 1);
+    }
+
+    #[tokio::test]
+    async fn logs_are_sanitized_truncated_and_state_file_is_private() {
+        let dir = TempDir::new();
+        let state = make_state(&dir).await;
+        let nasty = format!("ligne1\nligne2\r\x1b[31m{}", "a".repeat(3000));
+        state.log("WARN", nasty);
+        let msg = state.logs.lock().unwrap().back().unwrap().message.clone();
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('\r'));
+        assert!(!msg.contains('\x1b'));
+        assert!(msg.starts_with("ligne1 ligne2 "));
+        assert!(msg.ends_with('…'));
+        assert!(msg.chars().count() <= 2001);
+
+        state.save().await;
+        let state_path = dir.child("torrents.json");
+        assert!(state_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+}

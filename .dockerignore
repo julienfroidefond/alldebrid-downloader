@@ -1,0 +1,7 @@
+target/
+data/
+downloads/
+.git/
+.github/
+*.md
+.DS_Store

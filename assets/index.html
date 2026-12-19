@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="fr" data-type="software">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#080b11">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <title>AllDebrid Downloader</title>
+  <meta name="description" content="Client de téléchargement de torrents via AllDebrid, compatible API qBittorrent pour Sonarr, Radarr et Lidarr.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Aller au contenu</a>
+
+  <div id="boot" class="boot-screen" aria-hidden="true">
+    <div class="boot-mark">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M17.5 3 7 18h7l-1.5 11L24 13h-7.5z" fill="currentColor"/></svg>
+    </div>
+    <div class="boot-label">AllDebrid Downloader</div>
+  </div>
+
+  <section id="login-view" class="login-screen hidden" aria-labelledby="login-title">
+    <div class="login-card">
+      <div class="brand-mark brand-mark-lg" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M17.5 3 7 18h7l-1.5 11L24 13h-7.5z" fill="currentColor"/></svg>
+      </div>
+      <h1 id="login-title">AllDebrid Downloader</h1>
+      <p class="login-sub">Vos torrents téléchargés par AllDebrid, exposés comme un client qBittorrent à Sonarr, Radarr et Lidarr.</p>
+      <form id="login-form" class="stack" novalidate>
+        <div class="field">
+          <label for="login-username">Identifiant</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" required autofocus>
+        </div>
+        <div class="field">
+          <label for="login-password">Mot de passe</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <p id="login-error" class="form-error" role="alert" hidden></p>
+        <button class="btn btn-primary btn-block" type="submit">Se connecter</button>
+      </form>
+      <p class="login-hint">Première connexion : <code>admin</code> / <code>adminadmin</code> — à modifier dans les réglages.</p>
+    </div>
+  </section>
+
+  <div id="app-view" class="app hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M17.5 3 7 18h7l-1.5 11L24 13h-7.5z" fill="currentColor"/></svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">AllDebrid</span>
+          <span class="brand-sub">Downloader</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Navigation principale">
+        <button class="nav-item active" type="button" data-view="torrents">
+          <span class="icon" data-icon="torrent"></span>
+          <span class="nav-label">Torrents</span>
+          <span id="nav-count" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" type="button" data-view="settings">
+          <span class="icon" data-icon="settings"></span>
+          <span class="nav-label">Réglages</span>
+        </button>
+        <button class="nav-item" type="button" data-view="logs">
+          <span class="icon" data-icon="logs"></span>
+          <span class="nav-label">Journaux</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <button id="account-card" type="button" class="account-card" title="Ouvrir les réglages AllDebrid">
+          <span id="account-avatar" class="account-avatar">?</span>
+          <span class="account-text">
+            <span id="account-name" class="account-name">AllDebrid</span>
+            <span id="account-sub" class="account-sub">Non configuré</span>
+          </span>
+          <span id="account-dot" class="dot dot-neutral"></span>
+        </button>
+        <button id="logout-btn" type="button" class="btn btn-ghost btn-sm btn-block">
+          <span class="icon" data-icon="logout"></span>
+          <span>Déconnexion</span>
+        </button>
+      </div>
+    </aside>
+
+    <main id="main" class="main" tabindex="-1">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="page-title">Torrents</h1>
+          <p id="page-subtitle" class="page-sub">Suivi des téléchargements AllDebrid</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="conn-pill" class="conn-pill"><span class="dot dot-neutral"></span>AllDebrid</span>
+          <button id="refresh-btn" class="btn btn-ghost btn-icon" type="button" title="Rafraîchir" aria-label="Rafraîchir">
+            <span class="icon" data-icon="refresh"></span>
+          </button>
+        </div>
+      </header>
+
+      <!-- ================= Torrents ================= -->
+      <section id="view-torrents" class="view" aria-label="Torrents">
+        <div id="stats-grid" class="stats"></div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="toolbar">
+              <div id="filter-chips" class="filter-chips" role="tablist" aria-label="Filtrer les torrents"></div>
+              <label class="search-box">
+                <span class="icon" data-icon="search"></span>
+                <input id="search-input" type="search" placeholder="Rechercher un torrent…" aria-label="Rechercher un torrent" autocomplete="off">
+              </label>
+            </div>
+            <button id="toggle-add-btn" class="btn btn-primary" type="button">
+              <span class="icon" data-icon="plus"></span>
+              <span>Ajouter un torrent</span>
+            </button>
+          </div>
+
+          <div id="add-panel" class="add-panel hidden">
+            <form id="add-form">
+              <div class="field">
+                <label for="add-magnet">Lien(s) magnet ou infohash <span class="label-hint">— un par ligne</span></label>
+                <textarea id="add-magnet" rows="3" placeholder="magnet:?xt=urn:btih:…" spellcheck="false"></textarea>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="add-category">Catégorie</label>
+                  <select id="add-category"></select>
+                </div>
+                <div class="field">
+                  <label for="add-savepath">Dossier de destination <span class="label-hint">— optionnel</span></label>
+                  <input id="add-savepath" type="text" placeholder="Dossier par défaut" spellcheck="false">
+                </div>
+                <div class="field">
+                  <label for="add-tags">Tags <span class="label-hint">— séparés par des virgules</span></label>
+                  <input id="add-tags" type="text" placeholder="ex : sonarr, auto">
+                </div>
+                <div class="field">
+                  <label for="add-file">Ou fichier .torrent</label>
+                  <input id="add-file" type="file" accept=".torrent,application/x-bittorrent">
+                </div>
+              </div>
+              <div class="add-actions">
+                <button type="button" id="add-cancel-btn" class="btn btn-ghost">Annuler</button>
+                <button type="submit" class="btn btn-primary">
+                  <span class="icon" data-icon="cloud"></span>
+                  <span>Envoyer à AllDebrid</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div id="torrent-list" class="torrent-list" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- ================= Réglages ================= -->
+      <section id="view-settings" class="view hidden" aria-label="Réglages">
+        <div id="settings-content" class="settings-grid"></div>
+      </section>
+
+      <!-- ================= Journaux ================= -->
+      <section id="view-logs" class="view hidden" aria-label="Journaux">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Journal d'activité</h2>
+              <p class="panel-sub">Les 500 derniers événements du serveur</p>
+            </div>
+            <div class="row gap-sm">
+              <label class="check check-inline"><input id="logs-auto" type="checkbox" checked> Auto</label>
+              <button id="logs-refresh" class="btn btn-ghost btn-sm" type="button">
+                <span class="icon" data-icon="refresh"></span>
+                <span>Rafraîchir</span>
+              </button>
+            </div>
+          </div>
+          <div id="logs-list" class="logs-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modale de suppression -->
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <h2 id="modal-title">Supprimer le torrent</h2>
+      <p id="modal-text" class="modal-text"></p>
+      <label class="check">
+        <input id="modal-delete-files" type="checkbox">
+        <span>Supprimer aussi les fichiers téléchargés sur le disque</span>
+      </label>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn btn-ghost" type="button">Annuler</button>
+        <button id="modal-confirm" class="btn btn-danger" type="button">
+          <span class="icon" data-icon="trash"></span>
+          <span>Supprimer</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

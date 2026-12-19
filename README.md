@@ -1,0 +1,241 @@
+# AllDebrid Downloader
+
+[![CI](https://github.com/julienfroidefond/alldebrid-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/julienfroidefond/alldebrid-downloader/actions/workflows/ci.yml)
+[![Security scan](https://github.com/julienfroidefond/alldebrid-downloader/actions/workflows/security.yml/badge.svg)](https://github.com/julienfroidefond/alldebrid-downloader/actions/workflows/security.yml)
+
+Client de téléchargement de torrents **via AllDebrid**, écrit en Rust, qui expose une **API Web qBittorrent v2** pour être utilisé comme client de téléchargement par **Sonarr, Radarr, Lidarr** (et tout autre outil compatible qBittorrent).
+
+Un seul binaire embarque le serveur HTTP, le moteur de téléchargement, la persistance et l'interface web.
+
+---
+
+## Fonctionnalités
+
+- **Compatible API qBittorrent v2** : `auth/login`, `app/version`, `app/webapiVersion`, `app/preferences`, `app/setPreferences`, `torrents/info`, `torrents/add` (magnets, infohash, fichiers `.torrent`, URLs), `torrents/delete`, `torrents/pause`, `torrents/resume`, `torrents/files`, `torrents/properties`, `torrents/trackers`, `torrents/categories` (+ création / édition / suppression), `transfer/info`, `sync/maindata`.
+- **AllDebrid** : envoi des magnets (`/magnet/upload`) et fichiers `.torrent` (`/magnet/upload/file`), suivi via `/v4.1/magnet/status`, récupération de l'arborescence (`/magnet/files`), déverrouillage des liens (`/link/unlock`, y compris liens retardés), suppression et relance des magnets.
+- **Disponibilité des torrents** :
+  - `Disponible` : le torrent est prêt côté AllDebrid (cache/cloud).
+  - `Préparation AllDebrid` : AllDebrid télécharge le torrent sur ses serveurs (progression et nombre de pairs affichés).
+  - `Indisponible` : aucun pair / non téléchargé dans le délai / introuvable (expiré ou supprimé) — avec message explicite et bouton **Réessayer**.
+  - **Relance automatique** optionnelle des torrents indisponibles à intervalle configurable.
+- **Téléchargement** : téléchargement direct des liens déverrouillés vers le disque, reprise après pause/redémarrage via requêtes HTTP `Range` (fichiers `.part`), plusieurs fichiers en parallèle par torrent, limite de torrents simultanés avec file d'attente, calcul de vitesse et d'ETA.
+- **Filtres de fichiers** : liste d'extensions autorisées (ex. `mkv, mp4, srt`), exclusion des fichiers « sample », avec repli sur tous les fichiers si aucun ne correspond.
+- **Catégories** : nom → dossier de destination, créables depuis l'interface ou l'API qBittorrent (`tv`, `movies`, …).
+- **Réglages** : jeton API AllDebrid ou **connexion par code PIN**, dossier par défaut, concurrence, intervalle de suivi AllDebrid, filtres, pause par défaut, relance auto, port/écoute, identifiants web.
+- **Interface web** (embarquée, aucune ressource externe) : tableau de bord (vitesse, file d'attente, terminés, indisponibles, espace disque), liste des torrents avec filtres/recherche, détails et fichiers par torrent, ajout de magnet/.torrent, réglages, journaux. Interface responsive.
+- **Journal d'activité** : 500 derniers événements consultables dans l'interface.
+
+---
+
+## Démarrage rapide
+
+Prérequis : Rust ≥ 1.89 (édition 2024, testé avec Rust 1.100).
+
+```bash
+cargo build --release
+./target/release/alldebrid-downloader
+```
+
+Ou directement :
+
+```bash
+cargo run --release
+```
+
+Par défaut :
+
+- Interface web & API : **http://localhost:3000**
+- Identifiants : **admin / adminadmin** (à changer dans *Réglages → Serveur & accès*)
+- Dossier de données : `./data` (`config.json`, `torrents.json`)
+- Dossier de téléchargement par défaut : `./downloads`
+- Écoute locale par défaut (`127.0.0.1`) : pour un accès depuis le réseau ou un autre conteneur, mettez `listen_addr` à `0.0.0.0` dans les réglages ou définissez `AD_LISTEN_ADDR=0.0.0.0` (déjà fait dans l'image Docker).
+
+Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllDebrid**, collez votre jeton API (disponible sur [alldebrid.com/apikeys](https://alldebrid.com/apikeys)) ou utilisez **Code PIN**, puis testez la connexion.
+
+> Un compte AllDebrid **premium** est nécessaire pour l'upload de magnets/torrents. AllDebrid limite le nombre de magnets actifs (30) et l'API est limitée en débit ; l'application interroge les statuts de façon groupée.
+
+### Variable d'environnement
+
+| Variable | Défaut | Description |
+|---|---|---|
+| `AD_DATA_DIR` | `./data` | Dossier contenant `config.json` et `torrents.json`. |
+| `AD_API_BASE` | `https://api.alldebrid.com` | URL de base de l'API AllDebrid (utile pour un proxy ou des tests). |
+| `AD_LISTEN_ADDR` | valeur de `listen_addr` | Surcharge l'adresse d'écoute (non persistée). Défaut du fichier : `127.0.0.1`. L'image Docker positionne `0.0.0.0`. |
+| `AD_LISTEN_PORT` | valeur de `listen_port` | Surcharge le port d'écoute (non persistée). Défaut : `3000`. |
+
+---
+
+## Branchement dans Sonarr / Radarr / Lidarr
+
+1. Dans l'application : **Réglages → Catégories**, ajoutez par exemple `tv` → `/downloads/tv` pour Sonarr, `movies` → `/downloads/movies` pour Radarr. Le nom de la catégorie doit être **identique** à celui configuré dans Sonarr/Radarr.
+2. Dans Sonarr/Radarr : **Settings → Download Clients → Add → qBittorrent**.
+   - Host : adresse du serveur (ex. `localhost` ou nom du conteneur)
+   - Port : `3000` (ou votre port configuré)
+   - Username / Password : ceux de l'application
+   - Category : `tv` / `movies`
+3. Testez : l'API répond `v4.6.7` / Web API `2.9.3`.
+
+Comportement côté qBittorrent :
+
+- Un torrent est ajouté avec l'état `downloading`/`queuedDL` (préparation AllDebrid puis téléchargement local), `pausedDL` en pause, `uploading` avec `progress = 1` une fois terminé, et `error` si indisponible ou en erreur.
+- `Content path` suit les conventions qBittorrent : fichier unique à la racine du dossier de destination, dossier commun pour une arborescence, sinon sous-dossier au nom du torrent.
+- La suppression avec `deleteFiles=true` supprime les fichiers téléchargés (et les `.part`) et retire le magnet du compte AllDebrid.
+- Il n'y a **pas de partage (seeding)** : AllDebrid fournit les fichiers, le téléchargement local est à sens unique.
+
+---
+
+## Fonctionnement interne
+
+1. **Ajout** : le magnet (ou fichier `.torrent`) est envoyé à AllDebrid. La réponse indique si le torrent est déjà disponible (`ready`) ou en préparation, avec un `id` AllDebrid.
+2. **Suivi** : un gestionnaire en tâche de fond interroge périodiquement `/v4.1/magnet/status`. Les codes d'erreur AllDebrid sont traduits :
+   - `0..3` : en préparation (file, téléchargement, compression, upload) ;
+   - `4` : prêt ;
+   - `7`, `11`, `14`, `15` : disponible nulle part / aucun pair / supprimé / tracker injoignable → **Indisponible** ;
+   - `5`, `6`, `8`, `9`, `10`, `12`, `13` : autre erreur AllDebrid.
+3. **Fichiers** : une fois prêt, `/magnet/files` donne l'arborescence et les liens de fichiers ; les filtres d'extensions / sample sont appliqués, et les chemins sont déterminés.
+4. **Téléchargement** : chaque fichier est déverrouillé via `/link/unlock` (avec gestion des IDs retardés et nouvelles tentatives sur erreurs temporaires), puis téléchargé en streaming vers `<destination>.part`, repris avec `Range` s'il existe déjà, et renommé à la fin. Les liens sont redéverrouillés à chaque reprise.
+5. **Persistance** : l'état des torrents est sauvegardé régulièrement dans `data/torrents.json`. Au redémarrage, les téléchargements en cours repassent en file et reprennent là où ils en étaient.
+
+---
+
+## Docker
+
+L'image est construite et publiée sur Docker Hub par GitHub Actions (`deploy.yml`) :
+`julienfroidefond32/alldebrid-downloader:latest` (et `:version` à chaque release).
+
+```bash
+docker pull julienfroidefond32/alldebrid-downloader:latest
+docker run -d \
+  --name alldebrid-downloader \
+  -p 3000:3000 \
+  -v ./data:/data \
+  -v /chemin/vers/downloads:/downloads \
+  -e AD_DATA_DIR=/data \
+  julienfroidefond32/alldebrid-downloader:latest
+```
+
+Ou en local :
+
+```bash
+docker build -t alldebrid-downloader .
+docker run -d \
+  --name alldebrid-downloader \
+  -p 3000:3000 \
+  -v ./data:/data \
+  -v /chemin/vers/downloads:/downloads \
+  -e AD_DATA_DIR=/data \
+  alldebrid-downloader
+```
+
+Exemple `docker-compose.yml` :
+
+```yaml
+services:
+  alldebrid-downloader:
+    image: julienfroidefond32/alldebrid-downloader:latest
+    # ou build: .
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+      - /chemin/vers/downloads:/downloads
+    environment:
+      AD_DATA_DIR: /data
+    restart: unless-stopped
+```
+
+Pensez à configurer le dossier de téléchargement par défaut sur `/downloads` (ou les catégories vers `/downloads/tv`, `/downloads/movies`) pour que Sonarr/Radarr voient les mêmes chemins que le conteneur. L'image définit `AD_LISTEN_ADDR=0.0.0.0` pour que le port publié soit accessible (le fichier de config par défaut, hors Docker, écoute sur `127.0.0.1`).
+
+---
+
+## Configuration (`data/config.json`)
+
+Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit avec des permissions restreintes (`600` sur Unix). Principaux champs :
+
+| Champ | Description |
+|---|---|
+| `listen_addr`, `listen_port` | Adresse/port d'écoute (redémarrage requis après modification). Défaut : `127.0.0.1:3000`. |
+| `web_username`, `web_password_hash` | Identifiants de l'interface et de l'API qBittorrent. Le mot de passe est stocké sous forme de hash Argon2id (jamais en clair). |
+| `alldebrid_token` | Jeton API AllDebrid (en clair dans le fichier, protégé par permissions `600`). |
+| `default_save_path` | Dossier de destination par défaut. |
+| `categories` | `{ "nom": { "save_path": "..." } }`. |
+| `max_concurrent_downloads` | Torrents téléchargés simultanément (1–20). |
+| `download_parallelism` | Fichiers téléchargés en parallèle par torrent (1–8). |
+| `ad_poll_interval_secs` | Intervalle de suivi AllDebrid (1–60 s). |
+| `allowed_extensions` | Extensions autorisées sans point (vide = tout). |
+| `exclude_samples` | Ignore les fichiers contenant `sample`. |
+| `add_paused_default` | Ajoute les nouveaux torrents en pause. |
+| `auto_retry_unavailable`, `auto_retry_interval_secs` | Relance automatique des torrents indisponibles. |
+
+---
+
+## Sécurité
+
+- **Changez le mot de passe par défaut `adminadmin`** dès le premier lancement (Réglages → Serveur & accès).
+- **Écoute locale par défaut** : le serveur écoute sur `127.0.0.1:3000` et n'est donc pas exposé au réseau sans action explicite (`listen_addr` dans les réglages ou `AD_LISTEN_ADDR=0.0.0.0`). L'image Docker utilise `0.0.0.0` pour que le port publié fonctionne ; ne publiez ce port que sur un réseau de confiance ou derrière un reverse proxy.
+- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions.
+- **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax`, `Secure` automatiquement lorsque `X-Forwarded-Proto: https` est fourni par un reverse proxy. L'API qBittorrent accepte aussi HTTP Basic.
+- **Anti-bruteforce** : après 5 échecs de connexion, verrouillage progressif (60 s, puis 120 s, 240 s, 480 s, plafonné à 15 min) par couple IP + identifiant.
+- **CSRF** : les requêtes mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) avec un en-tête `Origin`, `Referer` ou `Sec-Fetch-Site` non même-origine sont refusées (les clients sans navigateur comme Sonarr/Radarr ne sont pas impactés).
+- **En-têtes HTTP** : `Content-Security-Policy` strict, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, et `Cache-Control: no-store` sur l'API.
+- **SSRF** : le téléchargement de `.torrent` par URL n'accepte que `http(s)`, refuse les identifiants dans l'URL, les adresses privées/loopback/lien-local/CGNAT/multicast/IPv6 locales (résolution DNS épinglée pour éviter le rebinding), limite les redirections à 3 et la taille à 16 Mio.
+- **Chemins de fichiers** : noms de fichiers et dossiers assainis, rejet de toute traversée (`..`, chemins absolus) à l'écriture comme à la suppression ; les suppressions sont confinées au dossier de destination du torrent.
+- **Corps des requêtes** : limite par défaut (2 Mio) et 16 Mio pour l'ajout de `.torrent`.
+- **Fichiers sensibles** : `data/config.json` et `data/torrents.json` en permissions `600`, dossier de données en `700` sur Unix. Le jeton AllDebrid reste en clair dans `config.json` (comme dans la plupart des clients auto-hébergés) : protégez le dossier de données.
+- **Journaux** : les caractères de contrôle sont neutralisés et les messages tronqués (pas d'injection ANSI/HTML).
+- **Interface** : toutes les données venant d'AllDebrid ou des torrents sont échappées HTML côté client.
+- Pour une exposition sur Internet, placez l'application derrière un reverse proxy HTTPS (Caddy, Traefik, Nginx…).
+
+---
+
+## Développement
+
+```bash
+cargo check
+cargo test
+```
+
+### Tests
+
+La suite compte **104 tests** (unitaires et d'intégration) sans aucun accès réseau réel : un serveur AllDebrid simulé (axum) et le routeur complet de l'application sont utilisés via `tower::ServiceExt::oneshot`.
+
+Couverture mesurée avec `llvm-cov` sur `cargo test` : **~93,5 % des lignes** au global (~95,1 % hors `main.rs`, qui ne contient que le câblage de démarrage). Les modules couverts :
+
+| Module | Couverture lignes |
+|---|---|
+| `model.rs`, `web.rs` | 100 % |
+| `auth.rs`, `qbittorrent.rs`, `config.rs` | ~97,5–97,8 % |
+| `api.rs`, `state.rs` | ~97,4 % |
+| `ops.rs` | ~94,9 % |
+| `manager.rs` | ~93,1 % |
+| `downloader.rs` | ~90,0 % |
+| `alldebrid.rs` | ~88,1 % |
+
+Ce qui est testé notamment : parsing des magnets (hex/base32), planification des chemins, filtres de fichiers, CRUD catégories, toutes les routes qBittorrent (auth, préférences, ajout multipart magnets/.torrent, info/filtres/tri/pagination, pause/reprise, suppression, fichiers/propriétés/trackers, transfert/sync), réglages et PIN, tableau de bord, téléchargements réels contre le serveur simulé (fichier unique, multi-fichiers, reprise `Range`, `.part`, flux tronqué, erreurs HTTP/déverrouillage, annulation), suivi AllDebrid (codes de statut, indisponibilité, repli sur statut individuel, relance auto), persistance/rechargement de l'état et **sécurité** (hachage Argon2id + migration, anti-bruteforce, révocation de sessions, CSRF, en-têtes de sécurité, SSRF et classification IP, traversée de chemins, permissions `600`, neutralisation des journaux).
+
+Structure :
+
+| Fichier | Rôle |
+|---|---|
+| `src/main.rs` | Démarrage, routes axum, arrêt propre. |
+| `src/config.rs` | Configuration, chargement/sauvegarde, assainissement des chemins. |
+| `src/model.rs` | Modèles `Torrent`, `TorrentFile`, états et disponibilité. |
+| `src/alldebrid.rs` | Client API AllDebrid v4/v4.1 (magnets, fichiers, unlock, PIN, user). |
+| `src/ops.rs` | Ajout, suppression, pause/reprise, relance, parsing magnet, sélection de fichiers. |
+| `src/manager.rs` | Boucle de fond : suivi AllDebrid, file d'attente, vitesses, relance auto. |
+| `src/downloader.rs` | Téléchargement HTTP avec reprise `Range`, parallélisme, annulation. |
+| `src/qbittorrent.rs` | Compatibilité API Web qBittorrent v2. |
+| `src/api.rs` | API JSON de l'interface web. |
+| `src/auth.rs` | Sessions et authentification (cookie / Basic). |
+| `src/state.rs` | État partagé, persistance, journaux, sessions. |
+| `src/web.rs` + `assets/` | Interface web embarquée dans le binaire. |
+
+---
+
+## Limites connues
+
+- Pas de seeding ni de ratio : AllDebrid n'expose pas le torrent sur le réseau pair-à-pair local.
+- Pas de sélection manuelle des fichiers depuis l'interface (filtrage par extensions / sample uniquement).
+- Un seul compte AllDebrid et un seul utilisateur web.
+- Les magnets actifs côté AllDebrid peuvent expirer ou être supprimés : l'application les signale comme introuvables/indisponibles et permet de réessayer.
+- En cas de vérification email demandée par AllDebrid (`AUTH_BLOCKED`), l'erreur est affichée dans les réglages/journaux ; il faut valider la connexion depuis le site AllDebrid avant de retester.

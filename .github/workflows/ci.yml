@@ -1,0 +1,156 @@
+name: CI
+
+# Rust quality gate: formatting, lints and the full test suite.
+#
+# Jobs run in parallel:
+#   - `changes`          — path filter
+#   - `dependabot-policy` — tests of the Dependabot auto-merge decision script
+#   - `lint`             — rustfmt + clippy
+#   - `test`             — nextest
+#   - `gate`             — aggregates the results, sole required status check
+#
+# Only `gate` is required on the protected branch, under the stable name
+# `Rust (fmt · clippy · test)`. A skipped job still satisfies a required check,
+# which is why the path filter lives inside a job rather than on the `on:`
+# trigger. The push to `main` only warms the cargo cache (compiles, no test run).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/ci.yml"
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    name: Detect Rust changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ github.event_name == 'push' && 'true' || steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Filter paths
+        id: filter
+        if: github.event_name != 'push'
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            rust:
+              - ".github/workflows/ci.yml"
+              - "src/**"
+              - "assets/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+
+  dependabot-policy:
+    name: Dependabot policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Test the eligibility rules
+        run: .github/scripts/dependabot-eligibility.test.sh
+
+  lint:
+    name: fmt · clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint
+          cache-on-failure: true
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: test
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          cache-on-failure: true
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Test
+        if: github.event_name != 'push'
+        run: cargo nextest run
+
+      - name: Build test binaries (cache warm-up)
+        if: github.event_name == 'push'
+        run: cargo nextest run --no-run
+
+  gate:
+    name: Rust (fmt · clippy · test)
+    if: always()
+    needs: [changes, lint, test]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Aggregate results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.changes.outputs.rust }}
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "rust changes  : $RUST ($CHANGES)"
+          echo "fmt · clippy  : $LINT"
+          echo "test          : $TEST"
+          if [ "$CHANGES" != "success" ]; then
+            echo "::error::the path filter job did not succeed"
+            exit 1
+          fi
+          if [ "$RUST" = "true" ] \
+            && { [ "$LINT" != "success" ] || [ "$TEST" != "success" ]; }; then
+            echo "::error::one or more required jobs did not succeed"
+            exit 1
+          fi
