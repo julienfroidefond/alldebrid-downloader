@@ -3,6 +3,7 @@ use crate::config::{CategoryConfig, absolutize, constant_time_eq};
 use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::AppState;
+use axum::extract::multipart::MultipartRejection;
 use axum::extract::{ConnectInfo, FromRequestParts, Multipart, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +24,21 @@ fn ok_text(body: &'static str) -> Response {
         body,
     )
         .into_response()
+}
+
+fn summarize_add_input(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        if let Some((_, parsed)) = ops::normalize_magnet(trimmed) {
+            return format!("magnet btih={} ({} caractères)", parsed.hash, trimmed.len());
+        }
+        return format!("magnet invalide ({} caractères)", trimmed.len());
+    }
+    if trimmed.is_empty() {
+        "entrée vide".to_string()
+    } else {
+        format!("entrée non-magnet ({} caractères)", trimmed.len())
+    }
 }
 
 fn split_hashes(s: &str) -> Vec<String> {
@@ -411,8 +427,16 @@ pub async fn torrents_info(
 
 pub async fn torrents_add(
     State(state): State<Arc<AppState>>,
-    mut multipart: Multipart,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Response {
+    let mut multipart = match multipart {
+        Ok(multipart) => multipart,
+        Err(error) => {
+            let message = format!("Multipart invalide : {error}");
+            state.log("ERROR", format!("API qBittorrent : {message}"));
+            return (StatusCode::BAD_REQUEST, message).into_response();
+        }
+    };
     let mut urls: Vec<String> = Vec::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut category = String::new();
@@ -459,6 +483,10 @@ pub async fn torrents_add(
             }
             Ok(None) => break,
             Err(e) => {
+                state.log(
+                    "ERROR",
+                    format!("API qBittorrent : erreur de lecture multipart : {e}"),
+                );
                 return (StatusCode::BAD_REQUEST, format!("Multipart invalide : {e}"))
                     .into_response();
             }
@@ -474,9 +502,10 @@ pub async fn torrents_add(
     let mut ok_count = 0usize;
     let mut errors: Vec<String> = Vec::new();
     for url in urls {
+        let summary = summarize_add_input(&url);
         match ops::add_any(&state, &url, base_opts.clone()).await {
             Ok(_) => ok_count += 1,
-            Err(e) => errors.push(e),
+            Err(e) => errors.push(format!("{summary}: {e}")),
         }
     }
     for (fname, bytes) in files {
@@ -1454,6 +1483,34 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Fails.");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn torrents_add_logs_and_reports_invalid_multipart_boundary() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v2/torrents/add")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(
+                "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A",
+            ))
+            .unwrap();
+        let resp = send(&router, req).await;
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("Multipart invalide"));
+        let logs = app.state.logs.lock().unwrap();
+        assert!(logs.iter().any(|entry| {
+            entry
+                .message
+                .contains("API qBittorrent : Multipart invalide")
+        }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
