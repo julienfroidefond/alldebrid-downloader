@@ -37,7 +37,8 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/>',
     external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
     x: '<path d="M6 6l12 12M18 6 6 18"/>',
-    link: '<path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/>'
+    link: '<path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/>',
+    list: '<path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/>'
   };
 
   function svg(name) {
@@ -180,7 +181,12 @@
     modalHash: null,
     pin: null,
     pinTimer: null,
-    loginInFlight: false
+    loginInFlight: false,
+    compactList: (() => {
+      try { return localStorage.getItem("ad-torrent-list-density") === "compact"; }
+      catch (_e) { return false; }
+    })(),
+    logsLevel: "ALL"
   };
 
   const FILTERS = [
@@ -662,6 +668,8 @@
   function renderTorrents(data) {
     const host = $("#torrent-list");
     if (!host) return;
+    host.classList.toggle("torrent-list-compact", state.compactList);
+    updateDensityButton();
     const all = (data && data.torrents) || [];
     if (!all.length) {
       host.innerHTML = `<div class="empty-state">
@@ -689,6 +697,16 @@
       return;
     }
     host.innerHTML = filtered.map(torrentCardHtml).join("");
+  }
+
+  function updateDensityButton() {
+    const button = $("#toggle-density-btn");
+    if (!button) return;
+    const compact = state.compactList;
+    button.title = compact ? "Vue détaillée" : "Vue compacte";
+    button.setAttribute("aria-label", compact ? "Activer la vue détaillée" : "Activer la vue compacte");
+    button.setAttribute("aria-pressed", String(compact));
+    button.classList.toggle("active", compact);
   }
 
   // ---------------------------------------------------------------------------
@@ -1312,12 +1330,19 @@
   function renderLogs() {
     const host = $("#logs-list");
     if (!host) return;
-    if (!state.logs.length) {
-      host.innerHTML = `<div class="logs-empty">Aucun événement pour le moment.</div>`;
+    const filtered = state.logs.filter((log) =>
+      state.logsLevel === "ALL" || log.level === state.logsLevel
+    );
+    const count = $("#logs-count");
+    if (count) {
+      count.textContent = `${filtered.length} affiché${filtered.length > 1 ? "s" : ""}`;
+    }
+    if (!filtered.length) {
+      host.innerHTML = `<div class="logs-empty">Aucun événement pour ce filtre.</div>`;
       return;
     }
     const levelClass = { INFO: "badge-blue", WARN: "badge-amber", ERROR: "badge-red", DEBUG: "badge-neutral" };
-    const rows = state.logs.slice().reverse().map((l) => `
+    const rows = filtered.slice().reverse().map((l) => `
       <div class="log-row">
         <span class="log-time">${esc(fmtDate(l.ts))}</span>
         <span class="badge ${levelClass[l.level] || "badge-neutral"} log-level">${esc(l.level || "INFO")}</span>
@@ -1393,6 +1418,15 @@
       else if (state.view === "settings") await loadSettings(false);
     });
 
+    $("#toggle-density-btn").addEventListener("click", () => {
+      state.compactList = !state.compactList;
+      try {
+        localStorage.setItem("ad-torrent-list-density", state.compactList ? "compact" : "detailed");
+      } catch (_e) { /* préférence visuelle non persistée */ }
+      updateDensityButton();
+      if (state.dashboard) renderTorrents(state.dashboard);
+    });
+
     $("#toggle-add-btn").addEventListener("click", () => {
       const panel = $("#add-panel");
       if (panel.classList.contains("hidden")) openAddPanel();
@@ -1441,6 +1475,10 @@
     $("#settings-content").addEventListener("click", onSettingsClick);
 
     $("#logs-refresh").addEventListener("click", () => loadLogs(false));
+    $("#logs-level").addEventListener("change", (e) => {
+      state.logsLevel = e.target.value;
+      renderLogs();
+    });
     $("#logs-auto").addEventListener("change", (e) => {
       state.logsAuto = e.target.checked;
       if (state.logsAuto) loadLogs(true);
