@@ -48,6 +48,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
     let mut last_ad_poll = Instant::now() - Duration::from_secs(3600);
     let mut last_save = Instant::now();
     let mut last_retry_scan = Instant::now() - Duration::from_secs(3600);
+    let mut last_stats_sample = Instant::now() - Duration::from_secs(60);
     let mut last_downloaded: HashMap<String, u64> = HashMap::new();
 
     loop {
@@ -69,6 +70,10 @@ pub async fn manager_loop(state: Arc<AppState>) {
         if last_save.elapsed() >= Duration::from_secs(2) {
             state.save().await;
             last_save = Instant::now();
+        }
+        if last_stats_sample.elapsed() >= Duration::from_secs(10) {
+            state.record_stats_sample().await;
+            last_stats_sample = Instant::now();
         }
         tokio::select! {
             _ = state.notify.notified() => {}

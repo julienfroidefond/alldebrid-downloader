@@ -18,6 +18,15 @@ pub struct LogEntry {
     pub message: String,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct StatsSample {
+    pub ts: i64,
+    pub speed: u64,
+    pub downloaded: u64,
+    pub active: usize,
+    pub total: usize,
+}
+
 #[derive(Clone)]
 pub struct DownloadControl {
     pub id: Uuid,
@@ -57,16 +66,11 @@ fn sanitize_log_message(message: &str) -> String {
     }
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct PersistedState {
-    #[serde(default)]
-    torrents: Vec<Torrent>,
-}
-
 pub struct AppState {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
     pub state_path: PathBuf,
+    pub stats_path: PathBuf,
     pub config: RwLock<Config>,
     pub torrents: RwLock<HashMap<String, Torrent>>,
     pub logs: Mutex<VecDeque<LogEntry>>,
@@ -110,40 +114,38 @@ impl AppState {
         api_base: String,
     ) -> Self {
         let _ = tokio::fs::create_dir_all(&data_dir).await;
+        let stats_path = data_dir.join("data.sqlite");
+        init_stats_db(&stats_path);
+        crate::storage::init(&stats_path);
         let mut torrents: HashMap<String, Torrent> = HashMap::new();
-        if let Ok(text) = tokio::fs::read_to_string(&state_path).await {
-            match serde_json::from_str::<PersistedState>(&text) {
-                Ok(persisted) => {
-                    for mut t in persisted.torrents {
-                        if t.uid.is_empty() {
-                            t.uid = Uuid::new_v4().to_string();
-                        }
-                        // Un téléchargement interrompu par l'arrêt du serveur repart en file.
-                        if t.state == TorrentState::Downloading {
-                            t.state = if t.paused {
-                                TorrentState::Paused
-                            } else {
-                                TorrentState::Queued
-                            };
-                        }
-                        t.dlspeed = 0;
-                        for f in &mut t.files {
-                            if f.status == FileStatus::Downloading {
-                                f.status = FileStatus::Pending;
-                            }
-                        }
-                        if !t.hash.is_empty() {
-                            torrents.insert(t.hash.clone(), t);
-                        }
-                    }
+        let persisted = crate::storage::load_torrents(&stats_path, &state_path);
+        for mut t in persisted {
+            if t.uid.is_empty() {
+                t.uid = Uuid::new_v4().to_string();
+            }
+            // Un téléchargement interrompu par l'arrêt du serveur repart en file.
+            if t.state == TorrentState::Downloading {
+                t.state = if t.paused {
+                    TorrentState::Paused
+                } else {
+                    TorrentState::Queued
+                };
+            }
+            t.dlspeed = 0;
+            for f in &mut t.files {
+                if f.status == FileStatus::Downloading {
+                    f.status = FileStatus::Pending;
                 }
-                Err(e) => eprintln!("[state] fichier d'état invalide: {e}"),
+            }
+            if !t.hash.is_empty() {
+                torrents.insert(t.hash.clone(), t);
             }
         }
         Self {
             data_dir,
             config_path,
             state_path,
+            stats_path,
             config: RwLock::new(config),
             torrents: RwLock::new(torrents),
             logs: Mutex::new(VecDeque::new()),
@@ -230,6 +232,72 @@ impl AppState {
         AllDebrid::with_base(self.http.clone(), token, self.api_base.clone())
     }
 
+    /// Persists one low-frequency sample used by the statistics dashboard.
+    pub async fn record_stats_sample(&self) {
+        let (speed, downloaded, active, total): (u64, u64, usize, usize) = {
+            let torrents = self.torrents.read().await;
+            (
+                torrents
+                    .values()
+                    .filter(|t| t.state == crate::model::TorrentState::Downloading)
+                    .map(|t| t.dlspeed)
+                    .sum(),
+                torrents.values().map(|t| t.downloaded).sum(),
+                torrents
+                    .values()
+                    .filter(|t| {
+                        matches!(
+                            t.state,
+                            crate::model::TorrentState::Downloading
+                                | crate::model::TorrentState::Fetching
+                                | crate::model::TorrentState::Queued
+                        )
+                    })
+                    .count(),
+                torrents.len(),
+            )
+        };
+        let path = self.stats_path.clone();
+        let ts = now();
+        let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = rusqlite::Connection::open(path)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO samples (ts, speed, downloaded, active, total) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![ts, speed as i64, downloaded as i64, active as i64, total as i64],
+            )?;
+            conn.execute("DELETE FROM samples WHERE ts < ?1", rusqlite::params![ts - 30 * 24 * 3600])?;
+            rusqlite::Result::Ok(())
+        })
+        .await;
+    }
+
+    pub async fn stats_samples(&self, since: i64) -> Vec<StatsSample> {
+        let path = self.stats_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(conn) = rusqlite::Connection::open(path) else {
+                return Vec::new();
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT ts, speed, downloaded, active, total FROM samples WHERE ts >= ?1 ORDER BY ts",
+            ) else {
+                return Vec::new();
+            };
+            let rows = stmt.query_map(rusqlite::params![since], |row| {
+                Ok(StatsSample {
+                    ts: row.get(0)?,
+                    speed: row.get::<_, i64>(1)?.max(0) as u64,
+                    downloaded: row.get::<_, i64>(2)?.max(0) as u64,
+                    active: row.get::<_, i64>(3)?.max(0) as usize,
+                    total: row.get::<_, i64>(4)?.max(0) as usize,
+                })
+            });
+            rows.map(|items| items.filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub fn log(&self, level: &str, message: impl Into<String>) {
         let message = sanitize_log_message(&message.into());
         let ts = now();
@@ -265,33 +333,12 @@ impl AppState {
             let map = self.torrents.read().await;
             map.values().cloned().collect()
         };
-        let persisted = PersistedState { torrents };
-        match serde_json::to_vec_pretty(&persisted) {
-            Ok(data) => {
-                let tmp = self.state_path.with_extension("json.tmp");
-                if let Some(parent) = self.state_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                if let Err(e) = tokio::fs::write(&tmp, data).await {
-                    eprintln!("[state] écriture temporaire impossible: {e}");
-                    return;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                }
-                if let Err(e) = tokio::fs::rename(&tmp, &self.state_path).await {
-                    eprintln!("[state] sauvegarde impossible: {e}");
-                }
-            }
-            Err(e) => eprintln!("[state] sérialisation impossible: {e}"),
-        }
+        crate::storage::save_torrents(&self.stats_path, &self.state_path, &torrents);
     }
 
     pub async fn save_config(&self) {
         let cfg = self.config.read().await.clone();
-        if let Err(e) = cfg.save(&self.config_path) {
+        if let Err(e) = crate::storage::save_config(&self.stats_path, &self.config_path, &cfg) {
             self.log(
                 "ERROR",
                 format!("Sauvegarde de la configuration impossible: {e}"),
@@ -330,6 +377,27 @@ impl AppState {
 
     pub async fn snapshot(&self, hash: &str) -> Option<Torrent> {
         self.torrents.read().await.get(hash).cloned()
+    }
+}
+
+fn init_stats_db(path: &std::path::Path) {
+    let Ok(conn) = rusqlite::Connection::open(path) else {
+        return;
+    };
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS samples (
+            ts INTEGER PRIMARY KEY,
+            speed INTEGER NOT NULL,
+            downloaded INTEGER NOT NULL,
+            active INTEGER NOT NULL,
+            total INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
 }
 

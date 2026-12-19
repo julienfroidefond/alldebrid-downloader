@@ -55,7 +55,7 @@ AD_ADMIN_PASSWORD=un-secret-long-et-aleatoire
 # AD_ADMIN_PASSWORD_FILE=/run/secrets/alldebrid_admin_password
 ```
 
-- Si `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`, prioritaire) est fourni, il est haché en Argon2id et stocké dans `data/config.json` (jamais en clair).
+- Si `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`, prioritaire) est fourni, il est haché en Argon2id et stocké dans `data/data.sqlite` (jamais en clair).
 - Sans secret fourni, un **mot de passe aléatoire** est généré au premier démarrage, affiché une seule fois dans les journaux et écrit dans `data/initial-admin-password.txt` (permissions `600`). Il est supprimé dès que le mot de passe est changé dans *Réglages → Serveur & accès*.
 - Un ancien `config.json` contenant encore le mot de passe par défaut `adminadmin` est automatiquement migré : le secret d'environnement est utilisé s'il est fourni, sinon un mot de passe aléatoire remplace `adminadmin`.
 - Si `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` est défini, il est **appliqué à chaque démarrage** (source de vérité) : modifiez `.env` puis redémarrez pour changer les identifiants. Sans variable d'environnement, le mot de passe défini dans l'interface (*Réglages → Serveur & accès*) est conservé.
@@ -63,7 +63,7 @@ AD_ADMIN_PASSWORD=un-secret-long-et-aleatoire
 Par défaut :
 
 - Interface web & API : **http://localhost:3000**
-- Dossier de données : `./data` (`config.json`, `torrents.json`)
+- Dossier de données : `./data` (`data.sqlite`, avec export JSON de compatibilité pendant la migration)
 - Dossier de téléchargement par défaut : `./downloads`
 - Écoute locale par défaut (`127.0.0.1`) : pour un accès depuis le réseau ou un autre conteneur, mettez `listen_addr` à `0.0.0.0` dans les réglages ou définissez `AD_LISTEN_ADDR=0.0.0.0` (déjà fait dans l'image Docker).
 
@@ -75,7 +75,7 @@ Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllD
 
 | Variable | Défaut | Description |
 |---|---|---|
-| `AD_DATA_DIR` | `./data` | Dossier contenant `config.json` et `torrents.json`. |
+| `AD_DATA_DIR` | `./data` | Dossier contenant `data.sqlite` et les exports JSON de compatibilité. |
 | `AD_ADMIN_USERNAME` | `admin` | Identifiant administrateur appliqué à chaque démarrage s'il est défini (sinon celui de la config est conservé). |
 | `AD_ADMIN_PASSWORD` | *(aucun)* | Mot de passe administrateur appliqué à chaque démarrage s'il est défini (prioritaire sur un mot de passe modifié dans l'interface). Sans lui, mot de passe aléatoire généré au premier démarrage. |
 | `AD_ADMIN_PASSWORD_FILE` | *(aucun)* | Chemin d'un fichier contenant le mot de passe (Docker secret). Prioritaire sur `AD_ADMIN_PASSWORD`. |
@@ -114,7 +114,7 @@ Comportement côté qBittorrent :
    - `5`, `6`, `8`, `9`, `10`, `12`, `13` : autre erreur AllDebrid.
 3. **Fichiers** : une fois prêt, `/magnet/files` donne l'arborescence et les liens de fichiers ; les filtres d'extensions / sample sont appliqués, et les chemins sont déterminés.
 4. **Téléchargement** : chaque fichier est déverrouillé via `/link/unlock` (avec gestion des IDs retardés et nouvelles tentatives sur erreurs temporaires), puis téléchargé en streaming vers `<destination>.part`, repris avec `Range` s'il existe déjà, et renommé à la fin. Les liens sont redéverrouillés à chaque reprise.
-5. **Persistance** : l'état des torrents est sauvegardé régulièrement dans `data/torrents.json`. Au redémarrage, les téléchargements en cours repassent en file et reprennent là où ils en étaient.
+5. **Persistance** : la configuration, les torrents et l'historique statistique sont stockés dans `data/data.sqlite`. Les anciens `config.json` / `torrents.json` sont importés automatiquement et restent temporairement exportés pour compatibilité. Au redémarrage, les téléchargements en cours repassent en file et reprennent là où ils en étaient.
 
 ---
 
@@ -191,7 +191,7 @@ Pensez à configurer le dossier de téléchargement par défaut sur `/downloads`
 
 ---
 
-## Configuration (`data/config.json`)
+## Configuration (`data/data.sqlite`)
 
 Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit avec des permissions restreintes (`600` sur Unix). Principaux champs :
 
@@ -216,7 +216,7 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 
 - **Aucun compte par défaut** : pas de `admin / adminadmin` embarqué. Les identifiants initiaux viennent de `AD_ADMIN_PASSWORD` / `AD_ADMIN_PASSWORD_FILE` (`.env` ou Docker secret), sinon un mot de passe aléatoire est généré au premier démarrage (affiché une fois, fichier `data/initial-admin-password.txt` en `600`, supprimé au changement). Un ancien `adminadmin` est automatiquement remplacé.
 - **Écoute locale par défaut** : le serveur écoute sur `127.0.0.1:3000` et n'est donc pas exposé au réseau sans action explicite (`listen_addr` dans les réglages ou `AD_LISTEN_ADDR=0.0.0.0`). L'image Docker utilise `0.0.0.0` pour que le port publié fonctionne ; ne publiez ce port que sur un réseau de confiance ou derrière un reverse proxy.
-- **Mots de passe** : hachage **Argon2id** (`web_password_hash`), comparaison à temps constant, migration automatique et effacement des anciens `web_password` en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` est appliqué à chaque démarrage et n'est jamais écrit en clair dans `config.json` (seul son hash Argon2id l'est) ; protégez `.env` (`chmod 600`) et ne le commitez pas.
+- **Mots de passe** : hachage **Argon2id**, comparaison à temps constant, migration automatique et effacement des anciens mots de passe en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` est appliqué à chaque démarrage et n'est jamais écrit en clair dans SQLite ; protégez `.env` (`chmod 600`) et ne le commitez pas.
 - **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax`, `Secure` automatiquement lorsque `X-Forwarded-Proto: https` est fourni par un reverse proxy. L'API qBittorrent accepte aussi HTTP Basic.
 - **Anti-bruteforce** : après 5 échecs de connexion, verrouillage progressif (60 s, puis 120 s, 240 s, 480 s, plafonné à 15 min) par couple IP + identifiant.
 - **CSRF** : les requêtes mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) avec un en-tête `Origin`, `Referer` ou `Sec-Fetch-Site` non même-origine sont refusées (les clients sans navigateur comme Sonarr/Radarr ne sont pas impactés).
@@ -224,7 +224,7 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 - **SSRF** : le téléchargement de `.torrent` par URL n'accepte que `http(s)`, refuse les identifiants dans l'URL, les adresses privées/loopback/lien-local/CGNAT/multicast/IPv6 locales (résolution DNS épinglée pour éviter le rebinding), limite les redirections à 3 et la taille à 16 Mio.
 - **Chemins de fichiers** : noms de fichiers et dossiers assainis, rejet de toute traversée (`..`, chemins absolus) à l'écriture comme à la suppression ; les suppressions sont confinées au dossier de destination du torrent.
 - **Corps des requêtes** : limite par défaut (2 Mio) et 16 Mio pour l'ajout de `.torrent`.
-- **Fichiers sensibles** : `data/config.json` et `data/torrents.json` en permissions `600`, dossier de données en `700` sur Unix. Le jeton AllDebrid reste en clair dans `config.json` (comme dans la plupart des clients auto-hébergés) : protégez le dossier de données.
+- **Fichiers sensibles** : `data/data.sqlite` en permission `600`, dossier de données en `700` sur Unix. Le jeton AllDebrid reste en clair dans SQLite (comme dans la plupart des clients auto-hébergés) : protégez le dossier de données.
 - **Journaux** : les caractères de contrôle sont neutralisés et les messages tronqués (pas d'injection ANSI/HTML).
 - **Interface** : toutes les données venant d'AllDebrid ou des torrents sont échappées HTML côté client.
 - Pour une exposition sur Internet, placez l'application derrière un reverse proxy HTTPS (Caddy, Traefik, Nginx…).
