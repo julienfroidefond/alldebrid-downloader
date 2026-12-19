@@ -151,6 +151,11 @@ docker run -d \
   alldebrid-downloader
 ```
 
+Le montage explicite de `./data:/data` est indispensable : il conserve la base
+`data.sqlite` quand le conteneur est recréé. Le Dockerfile ne déclare pas de
+volume anonyme afin d'éviter qu'un nouveau volume vide soit créé lors d'un
+nouveau `docker run`.
+
 Avec un Docker secret (recommandé en production) :
 
 ```bash
@@ -184,6 +189,26 @@ services:
       AD_DATA_DIR: /data
     restart: unless-stopped
 ```
+
+Un volume nommé convient aussi si les données ne doivent pas être stockées dans
+le répertoire du projet :
+
+```yaml
+services:
+  alldebrid-downloader:
+    image: julienfroidefond32/alldebrid-downloader:latest
+    volumes:
+      - alldebrid-data:/data
+      - /chemin/vers/downloads:/downloads
+    environment:
+      AD_DATA_DIR: /data
+
+volumes:
+  alldebrid-data:
+```
+
+Ne pas utiliser `docker compose down -v` avec cette configuration : l'option
+supprime le volume nommé et donc la base.
 
 `.env` n'est jamais copié dans l'image (`.dockerignore`) ni commité (`.gitignore`). Ne mettez jamais le mot de passe dans un `ARG`/`ENV` du `Dockerfile`.
 
