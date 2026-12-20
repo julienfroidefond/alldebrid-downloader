@@ -89,7 +89,9 @@ async fn run_extractor(archive: &Path, staging: &Path) -> Result<(), String> {
                 "{command}: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                failures.push(format!("{command}: commande absente"));
+            }
             Err(error) => failures.push(format!("{command}: {error}")),
         }
     }

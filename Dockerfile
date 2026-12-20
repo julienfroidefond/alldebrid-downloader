@@ -27,7 +27,7 @@ FROM debian:bookworm-slim
 ARG APT_CACHE_BUST=0
 RUN echo "apt cache-bust: ${APT_CACHE_BUST}" \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates unar libarchive-tools \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /src/target/release/alldebrid-downloader /app/alldebrid-downloader
