@@ -12,6 +12,7 @@ import {
   fmtDate,
   fmtDuration,
   fmtSpeed,
+  isExtracting,
   localProgress,
   phaseLabel,
   phaseOf,
@@ -471,6 +472,7 @@ function Row({
   const size = sizeOf(t);
   const cloud = cloudProgress(t);
   const local = localProgress(t);
+  const extracting = isExtracting(t);
 
   return (
     <motion.article
@@ -499,8 +501,8 @@ function Row({
           <div className="row-figure">
             {phase === "local" ? (
               <>
-                <strong>{Math.floor(local * 100)}&thinsp;%</strong>
-                <span>{fmtSpeed(t.dlspeed)}</span>
+                <strong>{extracting ? "…" : `${Math.floor(local * 100)}\u2009%`}</strong>
+                <span>{extracting ? "Décompression" : fmtSpeed(t.dlspeed)}</span>
               </>
             ) : phase === "cloud" ? (
               <>
@@ -538,12 +540,19 @@ function Row({
       </div>
 
       {phase !== "done" && (
-        <div className="track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(local * 100)} aria-label="Progression">
+        <div
+          className={`track ${extracting ? "track-extracting" : ""}`}
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          {...(extracting ? {} : { "aria-valuenow": Math.round(local * 100) })}
+          aria-label={extracting ? "Décompression en cours" : "Progression"}
+        >
           <span className="track-cloud">
             <motion.span animate={{ scaleX: cloud }} transition={softSpring} />
           </span>
           <span className="track-local">
-            <motion.span animate={{ scaleX: local }} transition={softSpring} />
+            <motion.span animate={{ scaleX: extracting ? 1 : local }} transition={softSpring} />
           </span>
         </div>
       )}
@@ -579,6 +588,14 @@ function RowMeta({ t, phase, size, autoRetry }: { t: Torrent; phase: Phase; size
     );
   }
   if (phase === "local") {
+    if (isExtracting(t)) {
+      return (
+        <>
+          <span>{t.stage?.replace(/^AllDebrid : /, "") || "Décompression des archives…"}</span>
+          <span>Traitement en cours</span>
+        </>
+      );
+    }
     return (
       <>
         <span>
