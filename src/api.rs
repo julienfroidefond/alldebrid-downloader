@@ -498,13 +498,7 @@ pub async fn settings_update(
     }
     if credentials_changed {
         let current = cookie_value(&headers, "SID");
-        let mut sessions = state.sessions.write().await;
-        if let Some(cur) = current {
-            sessions.retain(|k, _| k == &cur);
-        } else {
-            sessions.clear();
-        }
-        drop(sessions);
+        state.revoke_other_sessions(current.as_deref()).await;
         state.log(
             "INFO",
             "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
