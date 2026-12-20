@@ -86,6 +86,18 @@ pub async fn apple_touch_icon() -> Response {
         .into_response()
 }
 
+pub async fn font_display() -> Response {
+    let bytes = include_bytes!("../assets/fonts/bricolage-grotesque.woff2");
+    (
+        [
+            (header::CONTENT_TYPE, "font/woff2"),
+            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        bytes.as_slice(),
+    )
+        .into_response()
+}
+
 pub async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Not found").into_response()
 }
@@ -141,6 +153,10 @@ mod tests {
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/svg+xml");
         let fav = crate::test_support::body_text(resp).await;
         assert!(fav.contains("<svg"));
+
+        let resp = send(&router, get_req("/fonts/bricolage-grotesque.woff2", None)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "font/woff2");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

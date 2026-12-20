@@ -219,6 +219,9 @@ async fn apply_status(state: &Arc<AppState>, hash: &str, uid: &str, st: &AdMagne
             4 => {
                 let was_ready = t.ad_ready;
                 t.ad_ready = true;
+                if t.ready_on.is_none() {
+                    t.ready_on = Some(now());
+                }
                 t.availability = Availability::Available;
                 t.error = None;
                 if t.state != TorrentState::Paused && t.state != TorrentState::Completed {

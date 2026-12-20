@@ -94,6 +94,8 @@ pub struct Torrent {
     pub dlspeed: u64,
     pub added_on: i64,
     pub completion_on: Option<i64>,
+    /// Moment où AllDebrid a fini de préparer le torrent (fichiers prêts)
+    pub ready_on: Option<i64>,
     pub tracker: String,
     pub last_activity: i64,
     pub retry_count: u32,

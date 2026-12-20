@@ -31,6 +31,62 @@ pub struct StatsSample {
     pub queued: usize,
     pub errors: usize,
     pub paused: usize,
+    /// Vitesse maximale observée dans le seau d'agrégation
+    pub speed_max: u64,
+}
+
+/// Un téléchargement terminé, conservé même après suppression du torrent.
+#[derive(Serialize, Clone, Debug)]
+pub struct HistoryEntry {
+    pub hash: String,
+    pub name: String,
+    pub category: String,
+    pub size: u64,
+    pub files: usize,
+    pub added_on: i64,
+    pub ready_on: Option<i64>,
+    pub completed_on: i64,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct HistoryTotals {
+    pub count: u64,
+    pub bytes: u64,
+    pub first_completed_on: Option<i64>,
+}
+
+impl HistoryEntry {
+    pub fn from_torrent(t: &Torrent) -> Option<Self> {
+        let completed_on = t.completion_on?;
+        Some(Self {
+            hash: t.hash.clone(),
+            name: t.name.clone(),
+            category: t.category.clone(),
+            size: if t.size > 0 { t.size } else { t.total_size },
+            files: t.files.iter().filter(|f| f.selected).count(),
+            added_on: t.added_on,
+            ready_on: t.ready_on,
+            completed_on,
+        })
+    }
+}
+
+fn insert_history(conn: &rusqlite::Connection, e: &HistoryEntry) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT OR IGNORE INTO history
+         (hash, completed_on, name, category, size, files, added_on, ready_on)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![
+            e.hash,
+            e.completed_on,
+            e.name,
+            e.category,
+            e.size as i64,
+            e.files as i64,
+            e.added_on,
+            e.ready_on,
+        ],
+    )
 }
 
 #[derive(Clone)]
@@ -127,6 +183,16 @@ impl AppState {
         let persisted_logs = crate::storage::load_logs(&stats_path);
         let mut torrents: HashMap<String, Torrent> = HashMap::new();
         let persisted = crate::storage::load_torrents(&stats_path, &state_path);
+        if let Ok(conn) = rusqlite::Connection::open(&stats_path) {
+            for t in persisted
+                .iter()
+                .filter(|t| t.state == TorrentState::Completed)
+            {
+                if let Some(entry) = HistoryEntry::from_torrent(t) {
+                    let _ = insert_history(&conn, &entry);
+                }
+            }
+        }
         for mut t in persisted {
             if t.uid.is_empty() {
                 t.uid = Uuid::new_v4().to_string();
@@ -325,19 +391,24 @@ impl AppState {
         .await;
     }
 
-    pub async fn stats_samples(&self, since: i64) -> Vec<StatsSample> {
+    /// Returns samples since `since`, aggregated in buckets of `bucket` seconds
+    /// so that long ranges stay light (≈ a few hundred points).
+    pub async fn stats_samples(&self, since: i64, bucket: i64) -> Vec<StatsSample> {
         let path = self.stats_path.clone();
+        let bucket = bucket.max(1);
         tokio::task::spawn_blocking(move || {
             let Ok(conn) = rusqlite::Connection::open(path) else {
                 return Vec::new();
             };
             let Ok(mut stmt) = conn.prepare(
-                "SELECT ts, speed, downloaded, active, total, completed, fetching, queued, errors, paused
-                 FROM samples WHERE ts >= ?1 ORDER BY ts",
+                "SELECT (ts / ?2) * ?2 AS b, CAST(AVG(speed) AS INTEGER), MAX(downloaded), MAX(active),
+                        MAX(total), MAX(completed), MAX(fetching), MAX(queued), MAX(errors),
+                        MAX(paused), MAX(speed)
+                 FROM samples WHERE ts >= ?1 GROUP BY b ORDER BY b",
             ) else {
                 return Vec::new();
             };
-            let rows = stmt.query_map(rusqlite::params![since], |row| {
+            let rows = stmt.query_map(rusqlite::params![since, bucket], |row| {
                 Ok(StatsSample {
                     ts: row.get(0)?,
                     speed: row.get::<_, i64>(1)?.max(0) as u64,
@@ -349,10 +420,72 @@ impl AppState {
                     queued: row.get::<_, i64>(7)?.max(0) as usize,
                     errors: row.get::<_, i64>(8)?.max(0) as usize,
                     paused: row.get::<_, i64>(9)?.max(0) as usize,
+                    speed_max: row.get::<_, i64>(10)?.max(0) as u64,
                 })
             });
             rows.map(|items| items.filter_map(Result::ok).collect())
                 .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Records a finished download in the persistent history.
+    pub async fn record_completion(&self, torrent: &Torrent) {
+        let Some(entry) = HistoryEntry::from_torrent(torrent) else {
+            return;
+        };
+        let path = self.stats_path.clone();
+        let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = rusqlite::Connection::open(path)?;
+            insert_history(&conn, &entry)?;
+            Ok(())
+        })
+        .await;
+    }
+
+    /// Finished downloads since `since` (most recent first) and all-time totals.
+    pub async fn history(&self, since: i64) -> (Vec<HistoryEntry>, HistoryTotals) {
+        let path = self.stats_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(conn) = rusqlite::Connection::open(path) else {
+                return (Vec::new(), HistoryTotals::default());
+            };
+            let totals = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(size), 0), MIN(completed_on) FROM history",
+                    [],
+                    |row| {
+                        Ok(HistoryTotals {
+                            count: row.get::<_, i64>(0)?.max(0) as u64,
+                            bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                            first_completed_on: row.get(2)?,
+                        })
+                    },
+                )
+                .unwrap_or_default();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT hash, name, category, size, files, added_on, ready_on, completed_on
+                 FROM history WHERE completed_on >= ?1 ORDER BY completed_on DESC LIMIT 5000",
+            ) else {
+                return (Vec::new(), totals);
+            };
+            let items = stmt
+                .query_map(rusqlite::params![since], |row| {
+                    Ok(HistoryEntry {
+                        hash: row.get(0)?,
+                        name: row.get(1)?,
+                        category: row.get(2)?,
+                        size: row.get::<_, i64>(3)?.max(0) as u64,
+                        files: row.get::<_, i64>(4)?.max(0) as usize,
+                        added_on: row.get(5)?,
+                        ready_on: row.get(6)?,
+                        completed_on: row.get(7)?,
+                    })
+                })
+                .map(|rows| rows.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            (items, totals)
         })
         .await
         .unwrap_or_default()
@@ -459,7 +592,19 @@ fn init_stats_db(path: &std::path::Path) {
             errors INTEGER NOT NULL DEFAULT 0,
             paused INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);",
+        CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
+        CREATE TABLE IF NOT EXISTS history (
+            hash TEXT NOT NULL,
+            completed_on INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT '',
+            size INTEGER NOT NULL DEFAULT 0,
+            files INTEGER NOT NULL DEFAULT 0,
+            added_on INTEGER NOT NULL DEFAULT 0,
+            ready_on INTEGER,
+            PRIMARY KEY (hash, completed_on)
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_on);",
     );
     // Migrate databases created before the status counters were added.
     for column in ["completed", "fetching", "queued", "errors", "paused"] {

@@ -1,16 +1,27 @@
 export type View = "torrents" | "stats" | "settings" | "logs";
 export type Level = "ALL" | "INFO" | "WARN" | "ERROR" | "DEBUG";
+
 export type TorrentFile = {
   name: string;
   size: number;
   downloaded: number;
   selected: boolean;
   status: string;
+  error?: string | null;
 };
+
+export type TorrentState =
+  | "queued"
+  | "fetching"
+  | "downloading"
+  | "paused"
+  | "completed"
+  | "error";
+
 export type Torrent = {
   hash: string;
   name: string;
-  state: string;
+  state: TorrentState;
   availability?: string;
   progress?: number;
   downloaded?: number;
@@ -18,32 +29,89 @@ export type Torrent = {
   total_size?: number;
   dlspeed?: number;
   added_on?: number;
+  completion_on?: number | null;
+  ready_on?: number | null;
   category?: string;
   tags?: string;
-  error?: string;
+  error?: string | null;
   stage?: string;
   save_path?: string;
+  content_path?: string;
   ad_status?: string;
+  ad_downloaded?: number;
+  ad_speed?: number;
+  ad_ready?: boolean;
+  seeders?: number | null;
+  eta_seconds?: number | null;
+  files_done?: number;
+  files_total?: number;
+  retry_count?: number;
+  next_retry_at?: number | null;
   files?: TorrentFile[];
 };
+
+export type AdUser = {
+  username: string;
+  email?: string;
+  is_premium: boolean;
+  is_trial: boolean;
+  premium_until: number;
+  fidelity_points: number;
+};
+
 export type Overview = {
   total: number;
+  active: number;
   downloading: number;
   fetching: number;
   queued: number;
+  paused: number;
   completed: number;
   unavailable: number;
   errored: number;
   dl_speed: number;
+  downloaded: number;
   free_space: number;
   total_space: number;
+  default_save_path: string;
+  ad_configured: boolean;
+  ad_user: AdUser | null;
+  ad_user_error: string | null;
+  version: string;
+  server_time: number;
 };
+
 export type Dashboard = { overview: Overview; torrents: Torrent[] };
 export type Log = { ts: number; level: string; message: string };
-export type Settings = Record<string, any> & { version?: string };
+
+export type Category = { name: string; save_path: string };
+export type Settings = {
+  listen_addr: string;
+  listen_port: number;
+  web_username: string;
+  web_password_set: boolean;
+  alldebrid_token_set: boolean;
+  alldebrid_token_hint: string;
+  default_save_path: string;
+  categories: Category[];
+  max_concurrent_downloads: number;
+  download_parallelism: number;
+  ad_poll_interval_secs: number;
+  allowed_extensions: string[];
+  exclude_samples: boolean;
+  add_paused_default: boolean;
+  auto_retry_unavailable: boolean;
+  auto_retry_interval_secs: number;
+  data_dir: string;
+  version: string;
+  alldebrid_user: AdUser | null;
+  alldebrid_user_error: string | null;
+};
+
 export type StatsPoint = {
   ts: number;
   speed: number;
+  speed_max: number;
   downloaded: number;
   active: number;
   total: number;
@@ -53,3 +121,24 @@ export type StatsPoint = {
   errors: number;
   paused: number;
 };
+
+export type HistoryEntry = {
+  hash: string;
+  name: string;
+  category: string;
+  size: number;
+  files: number;
+  added_on: number;
+  ready_on: number | null;
+  completed_on: number;
+};
+
+export type Statistics = {
+  range: number;
+  bucket: number;
+  samples: StatsPoint[];
+  history: HistoryEntry[];
+  totals: { count: number; bytes: number; first_completed_on: number | null };
+};
+
+export type Notify = (message: string, tone?: "success" | "error" | "info") => void;

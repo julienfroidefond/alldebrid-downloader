@@ -22,7 +22,13 @@ Un seul binaire embarque le serveur HTTP, le moteur de téléchargement, la pers
 - **Filtres de fichiers** : liste d'extensions autorisées (ex. `mkv, mp4, srt`), exclusion des fichiers « sample », avec repli sur tous les fichiers si aucun ne correspond.
 - **Catégories** : nom → dossier de destination, créables depuis l'interface ou l'API qBittorrent (`tv`, `movies`, …).
 - **Réglages** : jeton API AllDebrid ou **connexion par code PIN**, dossier par défaut, concurrence, intervalle de suivi AllDebrid, filtres, pause par défaut, relance auto, port/écoute, identifiants web.
-- **Interface web** (embarquée, aucune ressource externe) : tableau de bord (vitesse, file d'attente, terminés, indisponibles, espace disque), liste des torrents avec filtres/recherche, détails et fichiers par torrent, ajout de magnet/.torrent, réglages, journaux. Interface responsive.
+- **Interface web** (embarquée, aucune ressource externe) :
+  - **Téléchargements** : débit en direct avec courbe des 15 dernières minutes, fin estimée de la file, répartition par étape (chez AllDebrid → vers le disque → terminé), espace disque avec projection de la file ; liste triée par priorité avec barre de progression en deux temps (préparation AllDebrid puis transfert local), ETA, fichiers, relance groupée des erreurs, nettoyage des terminés.
+  - **Ajout rapide** : collez un magnet n'importe où sur la page, déposez des `.torrent` sur la fenêtre, ou `N` pour ouvrir le formulaire (plusieurs liens et fichiers à la fois, catégories en un clic).
+  - **Statistiques** : volume récupéré et nombre de téléchargements terminés (avec comparaison à la période précédente), délai médian, débit moyen et pointe, temps passé par étape, répartition par catégorie, rythme par jour/heure, file d'attente dans le temps, derniers terminés. L'historique des téléchargements terminés est conservé même après suppression des torrents.
+  - **Réglages** : liaison AllDebrid par code PIN, test de connexion, état premium, éditeur de catégories, extensions, valeurs à saisir dans Sonarr/Radarr à copier en un clic, barre d'enregistrement des modifications.
+  - **Journal** : suivi en direct, filtres par niveau, recherche, regroupement par jour.
+  - Raccourcis : `1`–`4` pour naviguer, `/` pour rechercher, `N` pour ajouter. Responsive (barre de navigation en bas sur mobile), animations respectant `prefers-reduced-motion`.
 - **Journal d'activité** : 500 derniers événements consultables dans l'interface.
 
 ---

@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "motion": "^12.43.0",
     "react": "latest",
     "react-dom": "latest",
     "typescript": "latest",
