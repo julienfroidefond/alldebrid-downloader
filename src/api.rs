@@ -734,6 +734,10 @@ pub struct UiDirectAddRequest {
     tags: Option<String>,
     #[serde(default)]
     paused: Option<bool>,
+    #[serde(default)]
+    extract: bool,
+    #[serde(default)]
+    extract_extensions: Vec<String>,
 }
 
 fn default_direct_via() -> String {
@@ -781,7 +785,18 @@ pub async fn ui_add_direct(
         save_path,
         paused: req.paused,
     };
-    match ops::add_direct(&state, &req.url, &filename, req.size, &req.via, opts).await {
+    match ops::add_direct(
+        &state,
+        &req.url,
+        &filename,
+        req.size,
+        &req.via,
+        opts,
+        req.extract,
+        req.extract_extensions,
+    )
+    .await
+    {
         Ok(hash) => Json(json!({"ok": true, "hash": hash})).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,

@@ -183,6 +183,70 @@ async fn run_download(
         return;
     }
 
+    if t.extract {
+        let archives: Vec<PathBuf> = t
+            .files
+            .iter()
+            .filter(|file| file.selected)
+            .filter_map(|file| crate::config::safe_join(&base_dir, &file.rel_path))
+            .filter(|path| crate::extract::is_archive(path))
+            .collect();
+        if !archives.is_empty() {
+            {
+                let mut map = state.torrents.write().await;
+                if let Some(current) = map.get_mut(&hash)
+                    && current.uid == uid
+                {
+                    current.ad_status = "Extraction des archives…".to_string();
+                    current.state = TorrentState::Downloading;
+                }
+            }
+            state.save().await;
+            match crate::extract::extract_archives(&base_dir, &archives, &t.extract_extensions)
+                .await
+            {
+                Ok(extracted) => {
+                    let mut map = state.torrents.write().await;
+                    if let Some(current) = map.get_mut(&hash)
+                        && current.uid == uid
+                    {
+                        current.files = extracted
+                            .iter()
+                            .filter_map(|file| {
+                                file.path
+                                    .strip_prefix(&base_dir)
+                                    .ok()
+                                    .map(|rel| TorrentFile {
+                                        name: rel.to_string_lossy().to_string(),
+                                        rel_path: rel.to_string_lossy().to_string(),
+                                        size: file.size,
+                                        selected: true,
+                                        downloaded: file.size,
+                                        status: FileStatus::Done,
+                                        ..Default::default()
+                                    })
+                            })
+                            .collect();
+                        current.size = extracted.iter().map(|file| file.size).sum();
+                        current.total_size = current.size;
+                        current.content_path = base_dir.to_string_lossy().to_string();
+                    }
+                }
+                Err(error) => {
+                    fail_torrent(&state, &hash, &uid, error).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    let Some(t) = state.snapshot(&hash).await else {
+        return;
+    };
+    if t.uid != uid {
+        return;
+    }
+    let name = t.name.clone();
     let mut all_done = false;
     let mut finished: Option<crate::model::Torrent> = None;
     {
