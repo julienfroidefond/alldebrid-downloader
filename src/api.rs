@@ -715,6 +715,82 @@ pub async fn ui_add_torrent(
         .into_response()
 }
 
+#[derive(Deserialize, Default)]
+pub struct UiDirectAddRequest {
+    url: String,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    size: u64,
+    #[serde(default = "default_direct_via")]
+    via: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    save_path: Option<String>,
+    #[serde(default)]
+    subfolder: Option<String>,
+    #[serde(default)]
+    tags: Option<String>,
+    #[serde(default)]
+    paused: Option<bool>,
+}
+
+fn default_direct_via() -> String {
+    "direct".to_string()
+}
+
+pub async fn ui_add_direct(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UiDirectAddRequest>,
+) -> Response {
+    let filename = req.filename.unwrap_or_else(|| {
+        url::Url::parse(req.url.trim())
+            .ok()
+            .and_then(|u| {
+                if let Some(filename) = u.query_pairs().find_map(|(key, value)| {
+                    (key == "filename" && !value.trim().is_empty()).then(|| value.into_owned())
+                }) {
+                    return Some(filename);
+                }
+                u.path_segments()
+                    .and_then(|mut s| s.next_back())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "download".to_string())
+    });
+    let category = req.category.unwrap_or_default();
+    let save_path = if let Some(subfolder) = req.subfolder.filter(|s| !s.trim().is_empty()) {
+        let base = state.config.read().await.resolve_save_path(&category, "");
+        match crate::config::safe_join(std::path::Path::new(&base), subfolder.trim()) {
+            Some(path) => path.to_string_lossy().to_string(),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": "Sous-dossier invalide"})),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        req.save_path.unwrap_or_default()
+    };
+    let opts = AddOptions {
+        category,
+        tags: req.tags.unwrap_or_default(),
+        save_path,
+        paused: req.paused,
+    };
+    match ops::add_direct(&state, &req.url, &filename, req.size, &req.via, opts).await {
+        Ok(hash) => Json(json!({"ok": true, "hash": hash})).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": error})),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn ui_retry(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
     match ops::retry_torrent(&state, &hash).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
@@ -880,6 +956,7 @@ mod tests {
                 downloaded: 600,
                 status: FileStatus::Done,
                 link: "l".into(),
+                link_via: "alldebrid".into(),
                 error: None,
             },
             TorrentFile {
@@ -890,6 +967,7 @@ mod tests {
                 downloaded: 0,
                 status: FileStatus::Downloading,
                 link: "l".into(),
+                link_via: "alldebrid".into(),
                 error: None,
             },
             TorrentFile {
@@ -900,6 +978,7 @@ mod tests {
                 downloaded: 0,
                 status: FileStatus::Skipped,
                 link: "l".into(),
+                link_via: "alldebrid".into(),
                 error: None,
             },
         ];

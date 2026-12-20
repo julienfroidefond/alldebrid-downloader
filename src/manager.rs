@@ -411,7 +411,17 @@ async fn schedule(state: &Arc<AppState>) {
     let max = cfg.max_concurrent_downloads.clamp(1, 20);
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
-        return;
+        let has_direct_job = state.torrents.read().await.values().any(|t| {
+            t.state == TorrentState::Queued
+                && !t.paused
+                && t.ad_ready
+                && t.files_fetched
+                && !t.files.is_empty()
+                && t.files.iter().all(|file| file.link_via == "direct")
+        });
+        if !has_direct_job {
+            return;
+        }
     }
     let mut candidates: Vec<(i64, String, String, String)> = {
         let map = state.torrents.read().await;
@@ -822,6 +832,7 @@ mod tests {
                 rel_path: format!("{name}.mkv"),
                 size: 1000,
                 link: link.to_string(),
+                link_via: "alldebrid".to_string(),
                 selected: true,
                 status: FileStatus::Pending,
                 ..Default::default()

@@ -52,10 +52,17 @@ pub struct TorrentFile {
     pub size: u64,
     /// Lien de fichier AllDebrid (`l`) à déverrouiller via /link/unlock
     pub link: String,
+    /// `direct` garde le lien tel quel ; `alldebrid` le déverrouille d'abord.
+    #[serde(default = "default_link_via")]
+    pub link_via: String,
     pub selected: bool,
     pub downloaded: u64,
     pub status: FileStatus,
     pub error: Option<String>,
+}
+
+fn default_link_via() -> String {
+    "alldebrid".to_string()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

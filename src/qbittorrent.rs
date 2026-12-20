@@ -1058,6 +1058,7 @@ mod tests {
             rel_path: rel.to_string(),
             size,
             link: format!("https://alldebrid.com/f/{rel}"),
+            link_via: "alldebrid".to_string(),
             selected,
             downloaded,
             status,

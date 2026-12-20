@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const CANCELLED_ERR: &str = "__cancelled__";
+const MAX_DIRECT_REDIRECTS: usize = 5;
 
 #[cfg(test)]
 const UNLOCK_RETRY_DELAY: Duration = Duration::from_millis(1);
@@ -294,6 +295,29 @@ async fn set_file_state(
     }
 }
 
+async fn set_file_size(state: &Arc<AppState>, hash: &str, uid: &str, idx: usize, size: u64) {
+    let mut map = state.torrents.write().await;
+    let Some(t) = map.get_mut(hash) else {
+        return;
+    };
+    if t.uid != uid {
+        return;
+    }
+    let Some(file) = t.files.get_mut(idx) else {
+        return;
+    };
+    if file.size == 0 {
+        file.size = size;
+        t.total_size = t.files.iter().map(|item| item.size).sum();
+        t.size = t
+            .files
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.size)
+            .sum();
+    }
+}
+
 async fn unlock_with_retry(
     ad: &AllDebrid,
     link: &str,
@@ -320,6 +344,59 @@ async fn unlock_with_retry(
             }
         }
     }
+}
+
+async fn send_direct_request(
+    state: &Arc<AppState>,
+    raw_url: &str,
+    offset: u64,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, String> {
+    let mut current = url::Url::parse(raw_url).map_err(|e| format!("URL invalide : {e}"))?;
+    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    for attempt in 0..=MAX_DIRECT_REDIRECTS {
+        let (host, addrs) = crate::ops::resolve_public_target(&current, allow_private).await?;
+        let mut builder = reqwest::Client::builder()
+            .user_agent(format!(
+                "alldebrid-downloader/{}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30));
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Client HTTP impossible : {e}"))?;
+        let mut req = client
+            .get(current.clone())
+            .header(reqwest::header::ACCEPT, "*/*");
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(CANCELLED_ERR.to_string()),
+            r = req.send() => r.map_err(|e| format!("Requête impossible : {e}"))?,
+        };
+        if resp.status().is_redirection() {
+            if attempt == MAX_DIRECT_REDIRECTS {
+                return Err("Trop de redirections".to_string());
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| "Redirection sans en-tête Location".to_string())?;
+            current = current
+                .join(location)
+                .map_err(|e| format!("Redirection invalide : {e}"))?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err("Trop de redirections".to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,26 +446,34 @@ async fn download_file(
 
     set_file_state(state, hash, uid, idx, FileStatus::Downloading, offset).await;
 
-    let direct_url = unlock_with_retry(ad, &file.link, cancel)
-        .await
-        .map_err(|e| {
-            if e == CANCELLED_ERR {
-                e
-            } else {
-                format!("Déverrouillage impossible pour {} : {e}", file.name)
-            }
-        })?;
+    let direct_url = if file.link_via == "direct" {
+        file.link.clone()
+    } else {
+        unlock_with_retry(ad, &file.link, cancel)
+            .await
+            .map_err(|e| {
+                if e == CANCELLED_ERR {
+                    e
+                } else {
+                    format!("Déverrouillage impossible pour {} : {e}", file.name)
+                }
+            })?
+    };
 
-    let mut req = state
-        .http
-        .get(&direct_url)
-        .header(reqwest::header::ACCEPT, "*/*");
-    if offset > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-    }
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(CANCELLED_ERR.to_string()),
-        r = req.send() => r.map_err(|e| format!("Requête impossible pour {} : {e}", file.name))?,
+    let resp = if file.link_via == "direct" {
+        send_direct_request(state, &direct_url, offset, cancel).await?
+    } else {
+        let mut req = state
+            .http
+            .get(&direct_url)
+            .header(reqwest::header::ACCEPT, "*/*");
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(CANCELLED_ERR.to_string()),
+            r = req.send() => r.map_err(|e| format!("Requête impossible pour {} : {e}", file.name))?,
+        }
     };
     let status = resp.status();
 
@@ -420,6 +505,9 @@ async fn download_file(
     } else {
         0
     };
+    if file.size == 0 && expected > 0 {
+        set_file_size(state, hash, uid, idx, expected).await;
+    }
 
     let mut out = if append {
         tokio::fs::OpenOptions::new()
@@ -511,6 +599,7 @@ mod tests {
             rel_path: rel.to_string(),
             size,
             link: link.to_string(),
+            link_via: "alldebrid".to_string(),
             selected,
             downloaded: 0,
             status: if selected {
@@ -1086,6 +1175,7 @@ mod security_tests {
                 rel_path: rel_path.to_string(),
                 size: 10,
                 link: "https://alldebrid.com/f/evil".to_string(),
+                link_via: "alldebrid".to_string(),
                 selected: true,
                 downloaded: 0,
                 status: FileStatus::Pending,
