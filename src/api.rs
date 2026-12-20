@@ -1001,7 +1001,7 @@ mod tests {
         assert_eq!(find("paused")["stage"], "En pause");
         assert_eq!(find("completed")["stage"], "Terminé");
         assert_eq!(find("completed")["progress"], 1.0);
-        assert_eq!(find("completed")["qbit_state"], "uploading");
+        assert_eq!(find("completed")["qbit_state"], "pausedDL");
         assert_eq!(find("unavailable")["stage"], "Indisponible");
         assert_eq!(find("errored")["stage"], "Erreur");
         assert_eq!(find("errored")["qbit_state"], "error");

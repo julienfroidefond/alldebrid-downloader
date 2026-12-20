@@ -1324,7 +1324,7 @@ mod tests {
         assert_eq!(b["eta"], 8640000);
 
         let d = find(&all, &h('4'));
-        assert_eq!(d["state"], "uploading");
+        assert_eq!(d["state"], "pausedDL");
         assert_eq!(d["progress"], 1.0);
         assert_eq!(d["amount_left"], 0);
         assert_eq!(d["completion_on"], 450);
