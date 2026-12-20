@@ -80,6 +80,11 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
     } else {
         t.downloaded
     };
+    let ratio = if t.state == TorrentState::Completed {
+        1.0
+    } else {
+        0.0
+    };
     let amount_left = size.saturating_sub(downloaded);
     let eta = t.eta_seconds().map(|e| e as i64).unwrap_or(8640000);
     let now_ts = now();
@@ -120,8 +125,11 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
         "up_limit": 0,
         "downloaded": downloaded,
         "uploaded": 0,
-        "ratio": 0.0,
-        "ratio_limit": -1.0,
+        "ratio": ratio,
+        // Sonarr checks that a completed torrent reached its configured ratio
+        // goal before allowing import cleanup. Debrid downloads do not seed,
+        // so report the goal as met once local download completion is reached.
+        "ratio_limit": 1.0,
         "alt_speed": false,
         "last_activity": t.last_activity,
         "content_path": content_path,
@@ -1331,6 +1339,8 @@ mod tests {
         assert_eq!(d["completion_on"], 450);
         assert_eq!(d["eta"], 0);
         assert_eq!(d["downloaded"], 4000);
+        assert_eq!(d["ratio"], 1.0);
+        assert_eq!(d["ratio_limit"], 1.0);
 
         let z = find(&all, &h('6'));
         assert_eq!(z["state"], "error");
