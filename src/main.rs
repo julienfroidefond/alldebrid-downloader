@@ -108,6 +108,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/ui/alldebrid/pin/start", post(api::pin_start))
         .route("/api/ui/alldebrid/pin/check", post(api::pin_check))
         .route("/api/ui/torrents/add", post(api::ui_add_torrent))
+        .route("/api/ui/direct/add", post(api::ui_add_direct))
         .route("/api/ui/torrents/{hash}/retry", post(api::ui_retry))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

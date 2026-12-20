@@ -81,7 +81,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn resolve_public_target(
+pub(crate) async fn resolve_public_target(
     url: &url::Url,
     allow_private: bool,
 ) -> Result<(String, Vec<SocketAddr>), String> {
@@ -317,6 +317,7 @@ pub fn flatten_ad_files(nodes: Vec<AdFileNode>, prefix: &str, out: &mut Vec<Torr
                 rel_path: rel,
                 size: node.size.unwrap_or(0),
                 link,
+                link_via: "alldebrid".to_string(),
                 selected: true,
                 downloaded: 0,
                 status: FileStatus::Pending,
@@ -698,6 +699,107 @@ pub async fn add_any(
     }
     // Infohash brut
     add_magnet(state, s, opts).await
+}
+
+/// Ajoute un fichier HTTP unique à la file locale.
+///
+/// Le lien peut être un fichier déjà direct ou un lien hébergeur à déverrouiller
+/// via AllDebrid. Le hash synthétique permet de réutiliser l'API qBittorrent
+/// existante pour le suivi, la pause et la suppression.
+pub async fn add_direct(
+    state: &Arc<AppState>,
+    url: &str,
+    filename: &str,
+    size: u64,
+    via: &str,
+    opts: AddOptions,
+) -> Result<String, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|e| format!("URL invalide : {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Seules les URLs http(s) sont autorisées".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL contenant des identifiants refusée".to_string());
+    }
+    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    resolve_public_target(&parsed, allow_private).await?;
+    let link_via = match via {
+        "direct" | "alldebrid" => via,
+        _ => return Err("Mode de lien invalide".to_string()),
+    };
+    if link_via == "alldebrid" && state.config.read().await.alldebrid_token.trim().is_empty() {
+        return Err("Clé API AllDebrid non configurée".to_string());
+    }
+    let hash = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )[..40]
+        .to_string();
+    let cfg = state.config.read().await.clone();
+    let category = opts.category.trim().to_string();
+    let save_path = cfg.resolve_save_path(&category, &opts.save_path);
+    let clean_name = sanitize_component(filename.trim());
+    let name = if clean_name == "_" {
+        "download".to_string()
+    } else {
+        clean_name
+    };
+    let content_path = crate::config::safe_join(&PathBuf::from(&save_path), &name)
+        .unwrap_or_else(|| PathBuf::from(&save_path))
+        .to_string_lossy()
+        .to_string();
+    let paused = opts.paused.unwrap_or(cfg.add_paused_default);
+    let uid = Uuid::new_v4().to_string();
+    let file = TorrentFile {
+        name: name.clone(),
+        rel_path: name.clone(),
+        size,
+        link: url.trim().to_string(),
+        link_via: link_via.to_string(),
+        selected: true,
+        status: FileStatus::Pending,
+        ..Default::default()
+    };
+    let ts = now();
+    let torrent = Torrent {
+        uid,
+        hash: hash.clone(),
+        name,
+        ad_status: if link_via == "direct" {
+            "Lien direct"
+        } else {
+            "Lien AllDebrid"
+        }
+        .to_string(),
+        ad_ready: true,
+        files_fetched: true,
+        files: vec![file],
+        save_path: save_path.clone(),
+        base_dir: save_path.clone(),
+        content_path,
+        category,
+        tags: normalize_tags(&opts.tags),
+        state: if paused {
+            TorrentState::Paused
+        } else {
+            TorrentState::Queued
+        },
+        availability: Availability::Available,
+        paused,
+        size,
+        total_size: size,
+        added_on: ts,
+        last_activity: ts,
+        ..Default::default()
+    };
+    state.torrents.write().await.insert(hash.clone(), torrent);
+    state.rid.fetch_add(1, Ordering::Relaxed);
+    let host = parsed.host_str().unwrap_or("hôte inconnu");
+    state.log("INFO", format!("Lien direct ajouté vers {host}"));
+    state.notify_worker();
+    state.save().await;
+    Ok(hash)
 }
 
 async fn delete_torrent_files(t: &Torrent) {
@@ -1113,6 +1215,7 @@ mod ops_more_tests {
             rel_path: rel.to_string(),
             size,
             link: format!("https://alldebrid.com/f/{rel}"),
+            link_via: "alldebrid".to_string(),
             selected,
             downloaded: 0,
             status: if selected {
@@ -1515,6 +1618,7 @@ mod ops_more_tests {
                 downloaded: 100,
                 status: FileStatus::Done,
                 link: "l1".into(),
+                link_via: "alldebrid".into(),
                 error: None,
             },
             TorrentFile {
@@ -1525,6 +1629,7 @@ mod ops_more_tests {
                 downloaded: 10,
                 status: FileStatus::Error,
                 link: "l2".into(),
+                link_via: "alldebrid".into(),
                 error: Some("bad".into()),
             },
             file("skipped.txt", 10, false),
