@@ -706,6 +706,7 @@ pub async fn add_any(
 /// Le lien peut être un fichier déjà direct ou un lien hébergeur à déverrouiller
 /// via AllDebrid. Le hash synthétique permet de réutiliser l'API qBittorrent
 /// existante pour le suivi, la pause et la suppression.
+#[allow(clippy::too_many_arguments)]
 pub async fn add_direct(
     state: &Arc<AppState>,
     url: &str,
@@ -713,6 +714,8 @@ pub async fn add_direct(
     size: u64,
     via: &str,
     opts: AddOptions,
+    extract: bool,
+    extract_extensions: Vec<String>,
 ) -> Result<String, String> {
     let parsed = url::Url::parse(url.trim()).map_err(|e| format!("URL invalide : {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -761,6 +764,19 @@ pub async fn add_direct(
         status: FileStatus::Pending,
         ..Default::default()
     };
+    let extract_extensions = if extract {
+        let normalized = normalize_extensions(&extract_extensions);
+        if normalized.is_empty() {
+            ["nsp", "xci", "nsz", "xcz"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            normalized
+        }
+    } else {
+        Vec::new()
+    };
     let ts = now();
     let torrent = Torrent {
         uid,
@@ -780,6 +796,8 @@ pub async fn add_direct(
         content_path,
         category,
         tags: normalize_tags(&opts.tags),
+        extract,
+        extract_extensions,
         state: if paused {
             TorrentState::Paused
         } else {

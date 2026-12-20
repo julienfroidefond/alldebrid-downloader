@@ -6,6 +6,7 @@ mod api;
 mod auth;
 mod config;
 mod downloader;
+mod extract;
 mod manager;
 mod model;
 mod ops;

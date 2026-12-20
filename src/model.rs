@@ -89,6 +89,10 @@ pub struct Torrent {
     pub content_path: String,
     pub category: String,
     pub tags: String,
+    /// Extrait les archives téléchargées avant de marquer le job terminé.
+    pub extract: bool,
+    /// Extensions autorisées lors de l'extraction, sans point.
+    pub extract_extensions: Vec<String>,
     pub state: TorrentState,
     pub availability: Availability,
     pub paused: bool,
