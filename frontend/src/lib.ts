@@ -140,6 +140,10 @@ export const cloudProgress = (t: Torrent) => {
 export const localProgress = (t: Torrent) =>
   t.state === "completed" ? 1 : Math.min(1, t.progress || 0);
 
+/** Archive extraction is a processing phase, not a byte-progress phase. */
+export const isExtracting = (t: Torrent) =>
+  /extraction|décompression/i.test(`${t.stage || ""} ${t.ad_status || ""}`);
+
 /* -------------------------------------------------------------------------- */
 /* Hooks                                                                       */
 /* -------------------------------------------------------------------------- */
