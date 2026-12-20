@@ -121,6 +121,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/favicon.svg", get(web::favicon))
         .route("/site.webmanifest", get(web::manifest))
         .route("/apple-touch-icon.png", get(web::apple_touch_icon))
+        .route("/fonts/bricolage-grotesque.woff2", get(web::font_display))
         .merge(public_api)
         .merge(protected)
         .fallback(web::not_found)

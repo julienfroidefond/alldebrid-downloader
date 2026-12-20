@@ -455,6 +455,9 @@ fn build_placeholder_torrent(
 fn apply_upload_success(t: &mut Torrent, uploaded: &crate::alldebrid::AdUploaded) {
     t.alldebrid_id = Some(uploaded.id);
     t.ad_ready = uploaded.ready;
+    if uploaded.ready {
+        t.ready_on = Some(now());
+    }
     t.ad_status = if uploaded.ready {
         "Ready".to_string()
     } else {

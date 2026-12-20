@@ -183,6 +183,7 @@ async fn run_download(
     }
 
     let mut all_done = false;
+    let mut finished: Option<crate::model::Torrent> = None;
     {
         let mut map = state.torrents.write().await;
         if let Some(t) = map.get_mut(&hash)
@@ -207,12 +208,16 @@ async fn run_download(
                 t.error = None;
                 t.dlspeed = 0;
                 t.last_activity = now();
+                finished = Some(t.clone());
             } else if !t.paused {
                 t.state = TorrentState::Queued;
             }
         }
     }
     state.rid.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = &finished {
+        state.record_completion(t).await;
+    }
     if all_done {
         state.log("INFO", format!("Téléchargement terminé : {name}"));
     }

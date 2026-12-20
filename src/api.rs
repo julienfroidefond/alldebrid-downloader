@@ -264,9 +264,19 @@ pub async fn statistics(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Json<Value> {
-    let range = query.range.clamp(3_600, 30 * 24 * 3_600);
-    let samples = state.stats_samples(now() - range).await;
-    Json(json!({ "range": range, "samples": samples }))
+    let range = query.range.clamp(3_600, 365 * 24 * 3_600);
+    let since = now() - range;
+    // ~720 points maximum, jamais moins que la période d'échantillonnage (10 s).
+    let bucket = (range / 720).max(10);
+    let samples = state.stats_samples(since, bucket).await;
+    let (history, totals) = state.history(since).await;
+    Json(json!({
+        "range": range,
+        "bucket": bucket,
+        "samples": samples,
+        "history": history,
+        "totals": totals
+    }))
 }
 
 #[derive(Serialize)]
@@ -770,6 +780,51 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["authenticated"], true);
         assert_eq!(v["username"], "admin");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn statistics_returns_history_and_bucketed_samples() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        let mut done = torrent(&"a".repeat(40), "finished");
+        done.state = TorrentState::Completed;
+        done.category = "tv".into();
+        done.size = 4096;
+        done.added_on = now() - 600;
+        done.ready_on = Some(now() - 300);
+        done.completion_on = Some(now() - 60);
+        app.state.record_completion(&done).await;
+        // Idempotent : la même complétion n'est comptée qu'une fois.
+        app.state.record_completion(&done).await;
+        // Un torrent non terminé n'entre pas dans l'historique.
+        app.state
+            .record_completion(&torrent(&"b".repeat(40), "pending"))
+            .await;
+        app.state.record_stats_sample().await;
+
+        let resp = send(
+            &router,
+            get_req("/api/ui/statistics?range=86400", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["range"], 86400);
+        assert_eq!(v["bucket"], 120);
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["name"], "finished");
+        assert_eq!(history[0]["category"], "tv");
+        assert_eq!(history[0]["size"], 4096);
+        assert!(history[0]["ready_on"].as_i64().is_some());
+        assert_eq!(v["totals"]["count"], 1);
+        assert_eq!(v["totals"]["bytes"], 4096);
+        let samples = v["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0]["speed_max"].as_u64().is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
