@@ -149,6 +149,10 @@ impl Torrent {
             TorrentState::Fetching => {
                 if self.ad_ready {
                     "queuedDL"
+                } else if self.ad_status_code == 1 && self.seeders == Some(0) {
+                    // AllDebrid still reports the magnet as downloading, but
+                    // there are no seeders available at the moment.
+                    "stalledDL"
                 } else {
                     "downloading"
                 }
@@ -234,6 +238,17 @@ mod tests {
 
         t.state = TorrentState::Fetching;
         t.ad_ready = false;
+        assert_eq!(t.qbit_state(), "downloading");
+        t.ad_status_code = 1;
+        t.seeders = Some(0);
+        assert_eq!(t.qbit_state(), "stalledDL");
+        t.seeders = Some(2);
+        assert_eq!(t.qbit_state(), "downloading");
+        t.seeders = Some(0);
+        t.ad_status_code = 2;
+        assert_eq!(t.qbit_state(), "downloading");
+        t.ad_status_code = 1;
+        t.seeders = None;
         assert_eq!(t.qbit_state(), "downloading");
         t.ad_ready = true;
         assert_eq!(t.qbit_state(), "queuedDL");
