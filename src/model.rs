@@ -145,9 +145,9 @@ impl Torrent {
             TorrentState::Downloading => "downloading",
             TorrentState::Paused => "pausedDL",
             // Completed files are not seeded by this client. Report them as
-            // stopped so Sonarr/Radarr can remove the torrent and its data
-            // after importing it.
-            TorrentState::Completed => "pausedDL",
+            // paused after upload completion so Sonarr/Radarr recognize the
+            // torrent as finished and can remove it and its data after import.
+            TorrentState::Completed => "pausedUP",
             TorrentState::Error => "error",
         }
     }
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(t.qbit_state(), "pausedDL");
 
         t.state = TorrentState::Completed;
-        assert_eq!(t.qbit_state(), "pausedDL");
+        assert_eq!(t.qbit_state(), "pausedUP");
 
         t.state = TorrentState::Error;
         assert_eq!(t.qbit_state(), "error");
