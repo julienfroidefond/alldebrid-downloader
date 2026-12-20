@@ -432,32 +432,18 @@ export function TorrentView({
 function Stats({ overview: o }: { overview: Overview }) {
   const cards = [
     [
-      "Vitesse actuelle",
+      "Torrents suivis",
+      String(o.total),
+      `${o.downloading + o.fetching} actif${o.downloading + o.fetching > 1 ? "s" : ""} · ${o.completed} terminé${o.completed > 1 ? "s" : ""}`,
+      "featured",
+      "torrent",
+    ],
+    [
+      "Vitesse totale",
       fmtSpeed(o.dl_speed),
-      `${o.downloading} téléchargement${o.downloading > 1 ? "s" : ""} actif${o.downloading > 1 ? "s" : ""}`,
+      `${o.downloading} téléchargement${o.downloading > 1 ? "s" : ""} en cours`,
       "accent",
       "bolt",
-    ],
-    [
-      "En préparation",
-      String(o.fetching + o.queued),
-      `${o.fetching} chez AllDebrid · ${o.queued} en attente`,
-      "blue",
-      "cloud",
-    ],
-    [
-      "Terminés",
-      String(o.completed),
-      `sur ${o.total} torrent${o.total > 1 ? "s" : ""}`,
-      "green",
-      "check",
-    ],
-    [
-      "Indisponibles",
-      String(o.unavailable),
-      `${o.errored} erreur${o.errored > 1 ? "s" : ""}`,
-      o.unavailable ? "red" : "",
-      "alert",
     ],
     [
       "Espace disque",
@@ -465,7 +451,7 @@ function Stats({ overview: o }: { overview: Overview }) {
       o.total_space
         ? `libre sur ${fmtBytes(o.total_space)}`
         : "dossier de destination",
-      "",
+      "blue",
       "disk",
     ],
   ];
