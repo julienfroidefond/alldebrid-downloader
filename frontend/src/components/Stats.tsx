@@ -73,11 +73,11 @@ export function StatsView() {
       </div>
 
       <div className="stats-summary">
+        <div className="stat blue"><span className="stat-label">Total de torrents</span><strong>{latest?.total || 0}</strong><span className="stat-sub">bibliothèque au dernier échantillon</span></div>
         <div className="stat"><span className="stat-label">Vitesse actuelle</span><strong>{fmtSpeed(latest?.speed || 0)}</strong><span className="stat-sub">échantillon le plus récent</span></div>
         <div className="stat accent"><span className="stat-label">Pic de vitesse</span><strong>{fmtSpeed(peak)}</strong><span className="stat-sub">sur la période</span></div>
         <div className="stat blue"><span className="stat-label">Volume en cours</span><strong>{fmtBytes(latest?.downloaded || 0)}</strong><span className="stat-sub">instantané des torrents conservés</span></div>
         <div className="stat green"><span className="stat-label">Vitesse moyenne</span><strong>{fmtSpeed(averageSpeed)}</strong><span className="stat-sub">sur les échantillons de la période</span></div>
-        <div className="stat"><span className="stat-label">Terminés</span><strong>{latest?.completed || 0}</strong><span className="stat-sub">torrents conservés</span></div>
         <div className={`stat ${(latest?.errors || 0) > 0 ? "red" : ""}`}><span className="stat-label">Erreurs</span><strong>{latest?.errors || 0}</strong><span className="stat-sub">sur le dernier échantillon</span></div>
       </div>
 
