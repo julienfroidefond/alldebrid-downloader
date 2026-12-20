@@ -87,7 +87,7 @@ export function SettingsView({
           <div className="field">
             <label htmlFor="s-path">Dossier par défaut</label>
             <input id="s-path" className="mono-input" value={form.default_save_path} onChange={(e) => set("default_save_path", e.target.value)} />
-            <span className="hint">Utilisé quand la catégorie n’a pas de dossier dédié.</span>
+            <span className="hint">Les catégories sans dossier dédié utilisent un sous-dossier portant leur nom.</span>
           </div>
           <Categories value={form.categories} onChange={(v) => set("categories", v)} />
           <div className="tuning">

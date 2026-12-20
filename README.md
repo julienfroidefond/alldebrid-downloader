@@ -93,7 +93,7 @@ Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllD
 
 ## Branchement dans Sonarr / Radarr / Lidarr
 
-1. Dans l'application : **Réglages → Catégories**, ajoutez par exemple `tv` → `/downloads/tv` pour Sonarr, `movies` → `/downloads/movies` pour Radarr. Le nom de la catégorie doit être **identique** à celui configuré dans Sonarr/Radarr.
+1. Dans l'application : **Réglages → Catégories**, ajoutez par exemple `tv` → `/downloads/tv` pour Sonarr, `movies` → `/downloads/movies` pour Radarr. Le nom de la catégorie doit être **identique** à celui configuré dans Sonarr/Radarr. Si aucun dossier n'est renseigné, l'application utilise automatiquement un sous-dossier du dossier par défaut (`/downloads/tv`, `/downloads/movies`, etc.).
 2. Dans Sonarr/Radarr : **Settings → Download Clients → Add → qBittorrent**.
    - Host : adresse du serveur (ex. `localhost` ou nom du conteneur)
    - Port : `3000` (ou votre port configuré)
