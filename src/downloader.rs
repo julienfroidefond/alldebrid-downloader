@@ -12,11 +12,17 @@ use uuid::Uuid;
 
 pub const CANCELLED_ERR: &str = "__cancelled__";
 const MAX_DIRECT_REDIRECTS: usize = 5;
+const MAX_DOWNLOAD_RETRIES: u32 = 3;
 
 #[cfg(test)]
 const UNLOCK_RETRY_DELAY: Duration = Duration::from_millis(1);
 #[cfg(not(test))]
 const UNLOCK_RETRY_DELAY: Duration = Duration::from_secs(3);
+
+#[cfg(test)]
+const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(1);
+#[cfg(not(test))]
+const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub fn spawn_download(
     state: Arc<AppState>,
@@ -109,7 +115,7 @@ async fn run_download(
             let cancel_c = cancel.clone();
             let base_c = base_dir.clone();
             set.spawn(async move {
-                let res = download_file(
+                let res = download_file_with_retry(
                     &state_c, &hash_c, &uid_c, &ad_c, &file, idx, &base_c, &cancel_c,
                 )
                 .await;
@@ -466,6 +472,44 @@ async fn send_direct_request(
         return Ok(resp);
     }
     Err("Trop de redirections".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_with_retry(
+    state: &Arc<AppState>,
+    hash: &str,
+    uid: &str,
+    ad: &AllDebrid,
+    file: &TorrentFile,
+    idx: usize,
+    base_dir: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        match download_file(state, hash, uid, ad, file, idx, base_dir, cancel).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error != CANCELLED_ERR && is_retryable_download_error(&error) => {
+                attempt += 1;
+                if attempt >= MAX_DOWNLOAD_RETRIES {
+                    return Err(error);
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(CANCELLED_ERR.to_string()),
+                    _ = tokio::time::sleep(DOWNLOAD_RETRY_DELAY * attempt) => {}
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn is_retryable_download_error(error: &str) -> bool {
+    error.starts_with("Requête impossible")
+        || error.starts_with("Erreur réseau pendant le téléchargement")
+        || error.starts_with("HTTP 5")
+        || error.starts_with("HTTP 408 ")
+        || error.starts_with("HTTP 429 ")
 }
 
 #[allow(clippy::too_many_arguments)]
