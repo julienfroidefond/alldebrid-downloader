@@ -256,11 +256,20 @@ impl Config {
             return absolutize(explicit);
         }
         let category = category.trim();
-        if !category.is_empty()
-            && let Some(cat) = self.categories.get(category)
-            && !cat.save_path.trim().is_empty()
-        {
-            return absolutize(&cat.save_path);
+        if !category.is_empty() {
+            if let Some(cat) = self.categories.get(category)
+                && !cat.save_path.trim().is_empty()
+            {
+                return absolutize(&cat.save_path);
+            }
+
+            // Keep categories separated even when no explicit category path
+            // exists. The sanitized component prevents category input from
+            // escaping the default download directory.
+            let category_dir = sanitize_component(category);
+            return clean_path(&PathBuf::from(&self.default_save_path).join(category_dir))
+                .to_string_lossy()
+                .to_string();
         }
         absolutize(&self.default_save_path)
     }
@@ -481,8 +490,8 @@ mod config_more_tests {
 
         assert_eq!(cfg.resolve_save_path("tv", "/explicit"), "/explicit");
         assert_eq!(cfg.resolve_save_path("tv", "  "), "/series");
-        assert_eq!(cfg.resolve_save_path("unknown", ""), "/default");
-        assert_eq!(cfg.resolve_save_path("empty", ""), "/default");
+        assert_eq!(cfg.resolve_save_path("unknown", ""), "/default/unknown");
+        assert_eq!(cfg.resolve_save_path("empty", ""), "/default/empty");
         assert_eq!(cfg.resolve_save_path("", ""), "/default");
         // Un chemin explicite relatif est rendu absolu.
         let rel = cfg.resolve_save_path("", "relative/dir");
