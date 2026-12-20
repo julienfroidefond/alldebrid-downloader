@@ -425,6 +425,10 @@ async fn send_direct_request(
                 "alldebrid-downloader/{}",
                 env!("CARGO_PKG_VERSION")
             ))
+            // Certains hébergeurs annoncent une compression ou un flux HTTP/2
+            // qu'ils interrompent avant la fin d'une grosse archive. Pour un
+            // fichier binaire, on préfère un flux HTTP/1.1 brut et reprenable.
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30));
@@ -436,7 +440,8 @@ async fn send_direct_request(
             .map_err(|e| format!("Client HTTP impossible : {e}"))?;
         let mut req = client
             .get(current.clone())
-            .header(reqwest::header::ACCEPT, "*/*");
+            .header(reqwest::header::ACCEPT, "*/*")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
         }
@@ -617,8 +622,8 @@ async fn download_file(
                 let _ = out.flush().await;
                 report_file_progress(state, hash, uid, idx, written).await;
                 return Err(format!(
-                    "Erreur réseau pendant le téléchargement de {} : {e}",
-                    file.name
+                    "Erreur réseau pendant le téléchargement de {} à l'octet {} : {e}",
+                    file.name, written
                 ));
             }
             None => break,
