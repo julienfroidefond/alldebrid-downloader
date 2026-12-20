@@ -551,23 +551,89 @@ impl AppState {
         let mut sessions = self.sessions.write().await;
         sessions.retain(|_, exp| *exp > now());
         sessions.insert(token.clone(), expires);
+        drop(sessions);
+
+        let path = self.stats_path.clone();
+        let stored_token = token.clone();
+        let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = rusqlite::Connection::open(path)?;
+            conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?1",
+                rusqlite::params![now()],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO web_sessions (token, expires_at) VALUES (?1, ?2)",
+                rusqlite::params![stored_token, expires],
+            )?;
+            Ok(())
+        })
+        .await;
         token
     }
 
     pub async fn is_session_valid(&self, token: &str) -> bool {
-        let mut sessions = self.sessions.write().await;
-        match sessions.get(token) {
-            Some(exp) if *exp > now() => true,
-            Some(_) => {
-                sessions.remove(token);
-                false
-            }
-            None => false,
+        let token = token.to_owned();
+        let cleanup_token = token.clone();
+        let path = self.stats_path.clone();
+        let valid = tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(path).ok()?;
+            conn.query_row(
+                "SELECT expires_at FROM web_sessions WHERE token = ?1",
+                rusqlite::params![token],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|expires| expires > now());
+
+        if !valid {
+            self.sessions.write().await.remove(&cleanup_token);
         }
+        valid
     }
 
     pub async fn drop_session(&self, token: &str) {
         self.sessions.write().await.remove(token);
+        let path = self.stats_path.clone();
+        let token = token.to_owned();
+        let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = rusqlite::Connection::open(path)?;
+            conn.execute(
+                "DELETE FROM web_sessions WHERE token = ?1",
+                rusqlite::params![token],
+            )?;
+            Ok(())
+        })
+        .await;
+    }
+
+    pub async fn revoke_other_sessions(&self, current: Option<&str>) {
+        let current = current.map(str::to_owned);
+        {
+            let mut sessions = self.sessions.write().await;
+            if let Some(current) = &current {
+                sessions.retain(|token, _| token == current);
+            } else {
+                sessions.clear();
+            }
+        }
+        let path = self.stats_path.clone();
+        let _ = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = rusqlite::Connection::open(path)?;
+            if let Some(current) = current {
+                conn.execute(
+                    "DELETE FROM web_sessions WHERE token != ?1",
+                    rusqlite::params![current],
+                )?;
+            } else {
+                conn.execute("DELETE FROM web_sessions", [])?;
+            }
+            Ok(())
+        })
+        .await;
     }
 
     pub async fn snapshot(&self, hash: &str) -> Option<Torrent> {
@@ -605,6 +671,13 @@ fn init_stats_db(path: &std::path::Path) {
             PRIMARY KEY (hash, completed_on)
         );
         CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_on);",
+    );
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_sessions (
+            token TEXT PRIMARY KEY,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at);",
     );
     // Migrate databases created before the status counters were added.
     for column in ["completed", "fetching", "queued", "errors", "paused"] {
