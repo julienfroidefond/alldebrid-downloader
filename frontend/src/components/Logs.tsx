@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Log } from "../types";
-import { copyText, fmtDay, json, useInterval } from "../lib";
+import { copyText, fmtDay, json, useInterval, useSingleFlight } from "../lib";
 import { Icon } from "./Icon";
 import { Empty, Segmented, Switch } from "./ui";
 
@@ -31,11 +31,23 @@ export function LogsView({ onError }: { onError: (e: unknown) => void }) {
   const [query, setQuery] = useState("");
   const [live, setLive] = useState(true);
 
-  const load = () => json<Log[]>("/api/ui/logs").then(setLogs).catch(onError);
+  const flight = useSingleFlight();
+  // Une erreur n’est signalée qu’une fois tant que le journal ne répond pas.
+  const failing = useRef(false);
+  const load = async ({ poll = false } = {}) => {
+    const r = await flight(() => json<Log[]>("/api/ui/logs"), { skipIfBusy: poll });
+    if (r.status === "ok") {
+      failing.current = false;
+      setLogs(r.value);
+    } else if (r.status === "error" && !failing.current) {
+      failing.current = true;
+      onError(r.error);
+    }
+  };
   useEffect(() => {
     load();
   }, []);
-  useInterval(load, live ? 3000 : null);
+  useInterval(() => load({ poll: true }), live ? 3000 : null);
 
   const counts = useMemo(() => {
     const c = { ALL: 0, ERROR: 0, WARN: 0, INFO: 0 } as Record<Lvl, number>;
