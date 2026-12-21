@@ -54,6 +54,11 @@ export function Row({
           <div className="row-title">
             <span className="row-name">{t.name || t.hash}</span>
             {t.category && <span className="tag">{t.category}</span>}
+            {t.reported_to_arr && (
+              <span className="tag tag-arr" title="Retiré de l’API qBittorrent : Sonarr/Radarr le marquent en échec et lancent une nouvelle recherche. Réessayer le fait réapparaître.">
+                Signalé en échec aux *arr
+              </span>
+            )}
           </div>
           <div className="row-meta">
             <RowMeta t={t} phase={phase} size={size} autoRetry={autoRetry} />
@@ -139,13 +144,24 @@ export function Row({
 function RowMeta({ t, phase, size, autoRetry }: { t: Torrent; phase: Phase; size: number; autoRetry: number }) {
   if (phase === "problem") {
     const unavailable = t.availability === "unavailable";
-    const next = t.next_retry_at ? t.next_retry_at - Date.now() / 1000 : null;
+    const next = t.next_retry_at != null ? t.next_retry_at - Date.now() / 1000 : null;
+    // Échéance affichée seulement si le serveur l’a réellement programmée ;
+    // un torrent signalé aux *arr ou au plafond de relances n’est plus relancé.
+    const retry = t.reported_to_arr
+      ? "signalé en échec à Sonarr/Radarr"
+      : t.auto_retry_exhausted
+        ? "relances automatiques épuisées"
+        : next == null
+          ? "relance automatique activée"
+          : next > 0
+            ? `nouvelle tentative dans ${fmtDuration(next)}`
+            : "nouvelle tentative en cours";
     return (
       <span className="meta-problem">
-        {unavailable ? "Introuvable chez AllDebrid (aucune source)" : t.error || "Erreur inconnue"}
-        {unavailable && autoRetry > 0 && (
-          <span className="muted"> · nouvelle tentative {next && next > 0 ? `dans ${fmtDuration(next)}` : "bientôt"}</span>
-        )}
+        {unavailable
+          ? `Introuvable chez AllDebrid${t.error ? ` : ${t.error}` : " (aucune source)"}`
+          : t.error || "Erreur inconnue"}
+        {unavailable && (autoRetry > 0 || t.reported_to_arr) && <span className="muted"> · {retry}</span>}
       </span>
     );
   }
@@ -153,7 +169,7 @@ function RowMeta({ t, phase, size, autoRetry }: { t: Torrent; phase: Phase; size
     if (t.extracting) {
       return (
         <>
-          <span>{t.stage?.replace(/^AllDebrid : /, "") || "Décompression des archives…"}</span>
+          <span>Décompression des archives…</span>
           <span>Traitement en cours</span>
         </>
       );
@@ -229,6 +245,12 @@ function Details({ t, onToast }: { t: Torrent; onToast: Notify }) {
           <dt>Statut AllDebrid</dt>
           <dd>{t.ad_status || "—"}</dd>
         </div>
+        {t.error && (
+          <div className="fact-wide">
+            <dt>Erreur</dt>
+            <dd className="meta-problem">{t.error}</dd>
+          </div>
+        )}
         <div className="fact-wide">
           <dt>Dossier</dt>
           <dd className="mono copyable">
@@ -263,8 +285,9 @@ function Details({ t, onToast }: { t: Torrent; onToast: Notify }) {
             return (
               <li key={f.name} className={`file file-${f.status}`}>
                 <Icon name={f.status === "done" ? "check" : f.status === "error" ? "alert" : "file"} />
-                <span className="file-name" title={f.name}>
+                <span className="file-name" title={f.error ? `${f.name} : ${f.error}` : f.name}>
                   {f.name}
+                  {f.error && <span className="meta-problem"> · {f.error}</span>}
                 </span>
                 <span className="file-size">{fmtBytes(f.size)}</span>
                 <span className="file-bar">

@@ -1,6 +1,28 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Valeur de `ad_status_code` quand le statut ne provient pas d'AllDebrid
+/// (envoi en cours, échec d'envoi, magnet introuvable…) : `ad_status_code` ne
+/// porte que des codes AllDebrid, la raison interne est dans `ad_status`.
+pub const AD_CODE_NONE: i32 = -1;
+
+/// Nombre maximal de relances automatiques consécutives d'un torrent indisponible.
+pub const MAX_AUTO_RETRIES: u32 = 10;
+
+/// Un magnet absent des réponses AllDebrid n'est déclaré introuvable qu'après
+/// ce nombre de sondages consécutifs…
+pub const MISSING_MIN_TICKS: u32 = 3;
+/// … et au moins cette durée (secondes) depuis la première absence.
+pub const MISSING_MIN_SECS: i64 = 60;
+
+/// Durée (secondes) au-delà de laquelle un statut AllDebrid sans `statusCode`
+/// fait passer le torrent en erreur.
+pub const UNKNOWN_STATUS_TIMEOUT_SECS: i64 = 600;
+
+/// Message d'un envoi à AllDebrid qui n'a jamais abouti (redémarrage pendant l'envoi).
+pub const UPLOAD_INTERRUPTED_MSG: &str =
+    "Envoi à AllDebrid interrompu : utilisez « Réessayer » pour renvoyer le torrent";
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -58,6 +80,14 @@ pub enum FileStatus {
     Error,
     Skipped,
 }
+
+/// Statut affiché pendant l'extraction des archives.
+pub const EXTRACTION_STATUS: &str = "Extraction des archives…";
+/// Statuts de fin d'extraction : ne contiennent ni « extraction » ni
+/// « décompression », pour que `is_extracting` redevienne faux.
+pub const EXTRACTION_DONE_STATUS: &str = "Archives extraites";
+pub const EXTRACTION_FAILED_STATUS: &str = "Archives non extraites";
+pub const EXTRACTION_PENDING_STATUS: &str = "Archives à extraire";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
@@ -128,11 +158,78 @@ pub struct Torrent {
     pub last_activity: i64,
     pub retry_count: u32,
     pub next_retry_at: Option<i64>,
+    /// Relances automatiques consécutives (remis à zéro quand AllDebrid a le
+    /// torrent prêt ou lors d'une relance manuelle).
+    pub auto_retries: u32,
+    /// Plafond de relances automatiques atteint : plus de relance programmée.
+    pub auto_retry_exhausted: bool,
+    /// Dernier état connu du signalement d'échec aux *arr (masquage de l'API
+    /// qBittorrent) : sert uniquement à ne journaliser le masquage qu'une fois.
+    /// La visibilité réelle est recalculée par [`Torrent::hidden_from_arr`].
+    pub arr_failure_reported: bool,
+    /// Problème AllDebrid transitoire (jeton refusé…) qui bloque un torrent en
+    /// attente sans le passer en erreur ; retiré dès que l'API répond de nouveau.
+    pub ad_warning: Option<String>,
     #[serde(skip)]
     pub missing_ticks: u32,
+    /// Moment de la première absence consécutive du magnet chez AllDebrid.
+    #[serde(skip)]
+    pub missing_since: Option<i64>,
+    /// Moment depuis lequel AllDebrid renvoie un statut sans `statusCode`.
+    #[serde(skip)]
+    pub status_unknown_since: Option<i64>,
+    /// Relance en cours (bouton ou auto-retry) : empêche deux relances concurrentes.
+    #[serde(skip)]
+    pub retrying: bool,
+}
+
+/// Politique de signalement des échecs définitifs aux *arr (option
+/// `report_failures_to_arr` active), dérivée de la configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrFailurePolicy {
+    /// Relance automatique des torrents indisponibles activée.
+    pub auto_retry: bool,
+    /// Nombre de relances automatiques consécutives infructueuses au-delà
+    /// duquel l'échec est définitif (`report_failure_after`).
+    pub after: u32,
 }
 
 impl Torrent {
+    /// Échec définitif chez AllDebrid, à signaler à Sonarr/Radarr.
+    ///
+    /// Le torrent doit être en erreur avec une indisponibilité AllDebrid
+    /// (`availability == Unavailable` : introuvable, sans source, listage
+    /// impossible), hors pause et hors relance en cours ; les erreurs locales
+    /// (disque, chemin refusé, liens à déverrouiller) et les refus AllDebrid
+    /// (`Availability::Error`) ne sont pas concernés. L'échec est alors
+    /// définitif si :
+    /// - la relance automatique est désactivée (aucune nouvelle tentative
+    ///   n'aura lieu sans action de l'utilisateur) ;
+    /// - ou le plafond de relances automatiques est atteint
+    ///   (`auto_retry_exhausted`) ;
+    /// - ou `auto_retries`, le nombre de relances automatiques consécutives
+    ///   déjà tentées (toutes échouées puisque le torrent est de nouveau en
+    ///   erreur), atteint le seuil `policy.after`.
+    ///
+    /// `auto_retries` est remis à zéro par une relance manuelle et quand
+    /// AllDebrid a de nouveau le torrent prêt : le torrent redevient alors
+    /// visible des *arr.
+    pub fn definitive_failure(&self, policy: ArrFailurePolicy) -> bool {
+        self.state == TorrentState::Error
+            && self.availability == Availability::Unavailable
+            && !self.paused
+            && !self.retrying
+            && (!policy.auto_retry
+                || self.auto_retry_exhausted
+                || self.auto_retries >= policy.after)
+    }
+
+    /// Torrent masqué de l'API qBittorrent : option active (`policy`
+    /// renseignée) et échec définitif.
+    pub fn hidden_from_arr(&self, policy: Option<ArrFailurePolicy>) -> bool {
+        policy.is_some_and(|p| self.definitive_failure(p))
+    }
+
     /// Étape du torrent, dérivée uniquement de son état interne.
     pub fn phase(&self) -> Phase {
         match self.state {
@@ -190,8 +287,20 @@ impl Torrent {
         }
     }
 
-    /// L'extraction des archives est une étape de traitement, sans progression en octets.
+    /// L'extraction des archives est une étape de traitement, sans progression
+    /// en octets. Seul un torrent en cours de téléchargement local peut être en
+    /// extraction : un statut résiduel (arrêt pendant l'extraction) ne fait
+    /// pas afficher `extracting: true` à vie.
     pub fn is_extracting(&self) -> bool {
+        if self.state != TorrentState::Downloading {
+            return false;
+        }
+        let status = self.ad_status.to_lowercase();
+        status.contains("extraction") || status.contains("décompression")
+    }
+
+    /// Statut AllDebrid résiduel de l'extraction, quel que soit l'état.
+    fn has_extraction_status(&self) -> bool {
         let status = self.ad_status.to_lowercase();
         status.contains("extraction") || status.contains("décompression")
     }
@@ -207,6 +316,9 @@ impl Torrent {
                 } else {
                     "Erreur".to_string()
                 }
+            }
+            TorrentState::Queued | TorrentState::Fetching if self.ad_warning.is_some() => {
+                self.ad_warning.clone().unwrap_or_default()
             }
             TorrentState::Queued => {
                 if self.ad_ready && self.files_fetched {
@@ -361,10 +473,32 @@ impl Torrent {
     // Chaque transition encode une règle métier ; les champs dérivés (tailles,
     // octets téléchargés) sont recalculés par le `TorrentStore` après mutation.
 
+    /// Torrent jamais confié à AllDebrid (pas d'identifiant, pas prêt) alors
+    /// qu'il attend AllDebrid : seul un envoi en cours explique cet état.
+    fn awaiting_upload(&self) -> bool {
+        self.alldebrid_id.is_none()
+            && !self.ad_ready
+            && matches!(
+                self.state,
+                TorrentState::Fetching | TorrentState::Queued | TorrentState::Paused
+            )
+    }
+
+    /// L'envoi à AllDebrid n'a jamais abouti : erreur récupérable via « Réessayer »
+    /// (ou par un nouvel ajout du même magnet, qui remplace l'entrée en erreur).
+    pub fn upload_interrupted(&mut self) {
+        self.reject(UPLOAD_INTERRUPTED_MSG);
+        self.ad_status_code = AD_CODE_NONE;
+    }
+
     /// Remise en état au chargement : un téléchargement interrompu par l'arrêt
-    /// du serveur repart en file (ou reste en pause).
+    /// du serveur repart en file (ou reste en pause) ; un envoi à AllDebrid
+    /// interrompu (aucun identifiant AllDebrid ni lien direct) passe en erreur,
+    /// sinon le torrent resterait « en attente d'AllDebrid » indéfiniment.
     pub fn recover_after_restart(&mut self) {
-        if self.state == TorrentState::Downloading {
+        if self.awaiting_upload() {
+            self.upload_interrupted();
+        } else if self.state == TorrentState::Downloading {
             self.state = if self.paused {
                 TorrentState::Paused
             } else {
@@ -389,13 +523,32 @@ impl Torrent {
     pub fn fail(&mut self, msg: impl Into<String>) {
         self.state = TorrentState::Error;
         self.error = Some(msg.into());
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_FAILED_STATUS.to_string();
+        }
         self.interrupt();
     }
 
-    /// Torrent introuvable ou sans source chez AllDebrid.
-    pub fn mark_unavailable(&mut self, msg: impl Into<String>) {
+    /// Torrent introuvable ou sans source chez AllDebrid. `retry_at` programme
+    /// la prochaine relance automatique (option active), sauf en pause : la
+    /// relance sera alors due dès la reprise.
+    pub fn mark_unavailable(&mut self, msg: impl Into<String>, retry_at: Option<i64>) {
         self.fail(msg);
         self.availability = Availability::Unavailable;
+        if !self.paused
+            && let Some(at) = retry_at
+        {
+            self.next_retry_at = Some(at);
+        }
+    }
+
+    /// Le listage des fichiers a échoué côté AllDebrid (magnet expiré, liste
+    /// vide) : le magnet n'est plus considéré prêt, pour que « Réessayer »
+    /// relance le magnet (puis le renvoie) au lieu de relister en boucle.
+    pub fn files_listing_failed(&mut self, msg: impl Into<String>, retry_at: Option<i64>) {
+        self.mark_unavailable(msg, retry_at);
+        self.ad_ready = false;
+        self.files_fetched = false;
     }
 
     /// Refus d'AllDebrid (ou configuration manquante) au moment de l'envoi.
@@ -428,14 +581,47 @@ impl Torrent {
         }
     }
 
-    /// Un sondage AllDebrid n'a pas retrouvé le magnet. Au troisième échec
-    /// consécutif, le torrent est déclaré indisponible (renvoie `true`).
-    pub fn missing_tick(&mut self) -> bool {
+    /// Un sondage AllDebrid n'a pas retrouvé le magnet. Après au moins
+    /// [`MISSING_MIN_TICKS`] échecs consécutifs étalés sur au moins
+    /// [`MISSING_MIN_SECS`] secondes, le torrent est déclaré indisponible
+    /// (renvoie `true`).
+    pub fn missing_tick(&mut self, now_ts: i64, retry_at: Option<i64>) -> bool {
         self.missing_ticks = self.missing_ticks.saturating_add(1);
-        if self.missing_ticks >= 3 && self.state != TorrentState::Error && !self.ad_ready {
-            self.mark_unavailable("Torrent introuvable chez AllDebrid (expiré ou supprimé)");
+        let since = *self.missing_since.get_or_insert(now_ts);
+        if self.missing_ticks >= MISSING_MIN_TICKS
+            && now_ts - since >= MISSING_MIN_SECS
+            && self.state != TorrentState::Error
+            && !self.ad_ready
+        {
+            self.mark_unavailable(
+                "Torrent introuvable chez AllDebrid (expiré ou supprimé)",
+                retry_at,
+            );
             self.ad_status = "Introuvable".to_string();
-            self.ad_status_code = 15;
+            self.ad_status_code = AD_CODE_NONE;
+            return true;
+        }
+        false
+    }
+
+    /// Le magnet a été retrouvé chez AllDebrid : fin de la série d'absences.
+    pub fn found_on_debrid(&mut self) {
+        self.missing_ticks = 0;
+        self.missing_since = None;
+    }
+
+    /// AllDebrid renvoie un statut sans `statusCode`. Le torrent garde son
+    /// état ; au-delà de [`UNKNOWN_STATUS_TIMEOUT_SECS`], il passe en erreur
+    /// (renvoie `true`) plutôt que de rester « en préparation » indéfiniment.
+    pub fn unknown_debrid_status(&mut self, now_ts: i64) -> bool {
+        let since = *self.status_unknown_since.get_or_insert(now_ts);
+        if now_ts - since >= UNKNOWN_STATUS_TIMEOUT_SECS && self.state != TorrentState::Error {
+            self.debrid_failed(
+                "Statut AllDebrid inconnu depuis plus de 10 minutes",
+                false,
+                None,
+            );
+            self.status_unknown_since = None;
             return true;
         }
         false
@@ -474,6 +660,9 @@ impl Torrent {
     pub fn debrid_ready(&mut self) -> bool {
         let was_ready = self.ad_ready;
         self.ad_ready = true;
+        // Le torrent est de nouveau disponible : le compteur d'auto-retry repart de zéro.
+        self.auto_retries = 0;
+        self.auto_retry_exhausted = false;
         if self.ready_on.is_none() {
             self.ready_on = Some(now());
         }
@@ -511,11 +700,19 @@ impl Torrent {
 
     /// Étape d'extraction des archives, comptée comme téléchargement local.
     pub fn start_extraction(&mut self) {
-        self.ad_status = "Extraction des archives…".to_string();
+        self.ad_status = EXTRACTION_STATUS.to_string();
         self.state = TorrentState::Downloading;
     }
 
-    /// Remplace les fichiers par le résultat de l'extraction.
+    /// Extraction interrompue (pause) : elle sera refaite à la reprise.
+    pub fn suspend_extraction(&mut self) {
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_PENDING_STATUS.to_string();
+        }
+    }
+
+    /// Remplace les fichiers par le résultat de l'extraction. `content_path`
+    /// est le sous-dossier dédié au job (jamais le dossier de destination).
     pub fn replace_with_extracted(&mut self, files: Vec<TorrentFile>, content_path: String) {
         self.files = files;
         self.total_size = 0;
@@ -524,6 +721,9 @@ impl Torrent {
 
     /// Fin du téléchargement local : tous les fichiers sélectionnés sont prêts.
     pub fn complete(&mut self) {
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_DONE_STATUS.to_string();
+        }
         self.state = TorrentState::Completed;
         self.availability = Availability::Available;
         self.completion_on = Some(now());
@@ -548,6 +748,13 @@ impl Torrent {
     }
 
     /// Reprise par l'utilisateur. Renvoie `false` si le torrent n'était pas en pause.
+    ///
+    /// Un torrent en erreur reste en erreur (no-op volontaire) : la reprise
+    /// (bouton ou `torrents/resume` de Sonarr/Radarr) ne doit pas relancer
+    /// implicitement un torrent ; seule l'action « Réessayer » (ou l'auto-retry)
+    /// le fait. Un torrent en pause jamais envoyé à AllDebrid (et dont l'envoi
+    /// n'est pas en cours) passe en erreur récupérable au lieu d'attendre
+    /// indéfiniment un identifiant AllDebrid.
     pub fn resume(&mut self) -> bool {
         if !self.paused {
             return false;
@@ -556,11 +763,60 @@ impl Torrent {
         if self.state == TorrentState::Paused {
             if self.ad_ready && self.files_fetched {
                 self.queue();
+            } else if self.alldebrid_id.is_none()
+                && !self.ad_ready
+                && !self.ad_status.starts_with("Envoi")
+            {
+                self.upload_interrupted();
             } else {
                 self.wait_for_debrid();
             }
         }
         true
+    }
+
+    /// Réserve la relance d'un torrent : seul un torrent en erreur, sans autre
+    /// relance en cours, peut être relancé (vérifié sous le verrou du registre).
+    /// Une relance manuelle remet à zéro le compteur d'auto-retry.
+    pub fn begin_retry(&mut self, auto: bool) -> Result<(), String> {
+        if self.retrying {
+            return Err("Relance déjà en cours".to_string());
+        }
+        if self.state != TorrentState::Error {
+            return Err("Seul un torrent en erreur peut être relancé".to_string());
+        }
+        self.retrying = true;
+        if auto {
+            self.auto_retries = self.auto_retries.saturating_add(1);
+        } else {
+            self.auto_retries = 0;
+            self.auto_retry_exhausted = false;
+        }
+        Ok(())
+    }
+
+    /// Fin de relance (succès ou échec).
+    pub fn end_retry(&mut self) {
+        self.retrying = false;
+    }
+
+    /// Plafond d'auto-retry atteint : plus aucune relance automatique programmée.
+    /// Renvoie `true` à la première constatation.
+    pub fn exhaust_auto_retry(&mut self) -> bool {
+        self.next_retry_at = None;
+        !std::mem::replace(&mut self.auto_retry_exhausted, true)
+    }
+
+    /// L'erreur vient de liens AllDebrid morts (déverrouillage refusé) : relancer
+    /// le téléchargement local avec les mêmes liens ne servirait à rien.
+    pub fn failed_on_debrid_links(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Déverrouillage impossible"))
+            && self
+                .files
+                .iter()
+                .any(|f| f.selected && f.link_via != "direct")
     }
 
     /// Nouvelle tentative après une erreur de téléchargement local : les
@@ -583,16 +839,23 @@ impl Torrent {
     /// Nouvelle tentative de récupération de la liste des fichiers AllDebrid.
     pub fn retry_file_listing(&mut self) {
         self.error = None;
+        self.availability = Availability::Unknown;
         self.wait_for_debrid();
     }
 
-    /// Le magnet a été relancé chez AllDebrid : préparation à reprendre de zéro.
+    /// Le magnet a été relancé (ou renvoyé) chez AllDebrid : préparation à
+    /// reprendre de zéro, liste des fichiers comprise (liens frais).
     pub fn restart_on_debrid(&mut self) {
         self.ad_ready = false;
+        self.files_fetched = false;
+        self.ready_on = None;
+        self.seeders = None;
         self.ad_status = "Queued".to_string();
         self.ad_status_code = 0;
         self.ad_downloaded = 0;
         self.ad_speed = 0;
+        self.missing_since = None;
+        self.status_unknown_since = None;
         self.availability = Availability::DebridDownloading;
         self.error = None;
         self.retry_count = self.retry_count.saturating_add(1);
@@ -841,6 +1104,9 @@ mod tests {
 
         assert!(!t.is_extracting());
         t.ad_status = "Extraction des archives…".into();
+        // Terminé : un statut d'extraction résiduel n'est pas une extraction en cours.
+        assert!(!t.is_extracting());
+        t.state = TorrentState::Downloading;
         assert!(t.is_extracting());
         t.ad_status = "DÉCOMPRESSION".into();
         assert!(t.is_extracting());
@@ -1059,9 +1325,10 @@ mod tests {
         assert_eq!(t.files[1].status, FileStatus::Done);
 
         let mut t = Torrent::default();
-        t.mark_unavailable("absent");
+        t.mark_unavailable("absent", None);
         assert_eq!(t.state, TorrentState::Error);
         assert_eq!(t.availability, Availability::Unavailable);
+        assert_eq!(t.next_retry_at, None);
 
         let mut t = Torrent::default();
         t.reject("refusé");
@@ -1096,29 +1363,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_tick_marks_unavailable_on_third_tick_unless_ready() {
+    fn missing_tick_needs_three_ticks_and_sixty_seconds_unless_ready() {
         let mut t = Torrent {
             state: TorrentState::Fetching,
             ..Default::default()
         };
-        assert!(!t.missing_tick());
-        assert!(!t.missing_tick());
-        assert!(t.missing_tick());
+        assert!(!t.missing_tick(1000, None));
+        assert!(!t.missing_tick(1003, None));
+        // Trois absences en ~9 s : pas encore introuvable (audit : seuil trop court).
+        assert!(!t.missing_tick(1009, None));
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert!(t.missing_tick(1060, Some(2000)));
         assert_eq!(t.state, TorrentState::Error);
         assert_eq!(t.availability, Availability::Unavailable);
         assert_eq!(t.ad_status, "Introuvable");
-        assert_eq!(t.ad_status_code, 15);
+        // Raison interne : pas de faux code AllDebrid (15 = « aucun pair »).
+        assert_eq!(t.ad_status_code, AD_CODE_NONE);
+        // La relance automatique est programmée.
+        assert_eq!(t.next_retry_at, Some(2000));
         // Déjà en erreur : plus de nouvelle transition.
-        assert!(!t.missing_tick());
-        assert_eq!(t.missing_ticks, 4);
+        assert!(!t.missing_tick(1100, None));
+        assert_eq!(t.missing_ticks, 5);
+
+        // Magnet retrouvé : la série d'absences repart de zéro.
+        let mut t = Torrent {
+            state: TorrentState::Fetching,
+            ..Default::default()
+        };
+        t.missing_tick(0, None);
+        t.found_on_debrid();
+        assert_eq!((t.missing_ticks, t.missing_since), (0, None));
 
         let mut ready = Torrent {
             state: TorrentState::Fetching,
             ad_ready: true,
             missing_ticks: 5,
+            missing_since: Some(0),
             ..Default::default()
         };
-        assert!(!ready.missing_tick());
+        assert!(!ready.missing_tick(1000, None));
         assert_eq!(ready.state, TorrentState::Fetching);
     }
 
@@ -1250,11 +1533,268 @@ mod tests {
 
         let mut cloud = Torrent {
             state: TorrentState::Fetching,
+            alldebrid_id: Some(1),
             ..Default::default()
         };
         cloud.pause();
         cloud.resume();
         assert_eq!(cloud.state, TorrentState::Fetching);
+
+        // Envoi en cours (pause pendant l'ajout) : la reprise attend la réponse.
+        let mut sending = Torrent {
+            state: TorrentState::Paused,
+            paused: true,
+            ad_status: "Envoi à AllDebrid…".into(),
+            ..Default::default()
+        };
+        sending.resume();
+        assert_eq!(sending.state, TorrentState::Fetching);
+    }
+
+    #[test]
+    fn resume_of_never_sent_torrent_becomes_recoverable_error() {
+        // Audit H1 : en pause sans identifiant AllDebrid ni envoi en cours, la
+        // reprise laissait le torrent « en attente d'AllDebrid » à vie.
+        let mut t = Torrent {
+            state: TorrentState::Paused,
+            paused: true,
+            magnet: Some("magnet:?xt=urn:btih:x".into()),
+            ad_status: "Queued".into(),
+            ..Default::default()
+        };
+        assert!(t.resume());
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.phase(), Phase::Problem);
+        assert_eq!(t.error.as_deref(), Some(UPLOAD_INTERRUPTED_MSG));
+    }
+
+    #[test]
+    fn recover_after_restart_fails_interrupted_uploads() {
+        // Audit H1 : redémarrage pendant l'envoi → `Fetching` sans identifiant.
+        for (state, paused) in [
+            (TorrentState::Fetching, false),
+            (TorrentState::Paused, true),
+            (TorrentState::Queued, false),
+        ] {
+            let mut t = Torrent {
+                state,
+                paused,
+                ad_status: "Envoi à AllDebrid…".into(),
+                ad_status_code: AD_CODE_NONE,
+                availability: Availability::DebridDownloading,
+                ..Default::default()
+            };
+            t.recover_after_restart();
+            assert_eq!(t.state, TorrentState::Error, "{state:?}");
+            assert_eq!(t.availability, Availability::Error);
+            assert_eq!(t.error.as_deref(), Some(UPLOAD_INTERRUPTED_MSG));
+        }
+
+        // Envoyé (identifiant connu) ou lien direct (prêt) : intact.
+        let mut sent = Torrent {
+            state: TorrentState::Fetching,
+            alldebrid_id: Some(3),
+            ..Default::default()
+        };
+        sent.recover_after_restart();
+        assert_eq!(sent.state, TorrentState::Fetching);
+        let mut direct = Torrent {
+            state: TorrentState::Queued,
+            ad_ready: true,
+            files_fetched: true,
+            ..Default::default()
+        };
+        direct.recover_after_restart();
+        assert_eq!(direct.state, TorrentState::Queued);
+    }
+
+    #[test]
+    fn mark_unavailable_schedules_auto_retry_unless_paused() {
+        // Audit H3 : l'échéance n'était jamais posée par ce chemin.
+        let mut t = Torrent::default();
+        t.mark_unavailable("absent", Some(42));
+        assert_eq!(t.next_retry_at, Some(42));
+        let mut paused = Torrent {
+            paused: true,
+            ..Default::default()
+        };
+        paused.mark_unavailable("absent", Some(42));
+        assert_eq!(paused.next_retry_at, None);
+    }
+
+    #[test]
+    fn files_listing_failure_forgets_readiness() {
+        // Audit H2 : `ad_ready` restait vrai, « Réessayer » relistait en boucle.
+        let mut t = Torrent {
+            state: TorrentState::Fetching,
+            ad_ready: true,
+            ..Default::default()
+        };
+        t.files_listing_failed("introuvable", Some(7));
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Unavailable);
+        assert!(!t.ad_ready);
+        assert!(!t.files_fetched);
+        assert_eq!(t.next_retry_at, Some(7));
+    }
+
+    #[test]
+    fn unknown_debrid_status_fails_after_timeout() {
+        let mut t = Torrent {
+            state: TorrentState::Fetching,
+            alldebrid_id: Some(1),
+            ..Default::default()
+        };
+        assert!(!t.unknown_debrid_status(100));
+        assert!(!t.unknown_debrid_status(100 + UNKNOWN_STATUS_TIMEOUT_SECS - 1));
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert!(t.unknown_debrid_status(100 + UNKNOWN_STATUS_TIMEOUT_SECS));
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Error);
+    }
+
+    #[test]
+    fn begin_retry_only_from_error_and_once_at_a_time() {
+        // Audit M5 : relance d'un torrent terminé / en cours, relances concurrentes.
+        for state in [
+            TorrentState::Completed,
+            TorrentState::Downloading,
+            TorrentState::Fetching,
+            TorrentState::Queued,
+            TorrentState::Paused,
+        ] {
+            let mut t = Torrent {
+                state,
+                ..Default::default()
+            };
+            assert!(t.begin_retry(false).is_err(), "{state:?}");
+            assert!(!t.retrying);
+        }
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            auto_retries: 4,
+            auto_retry_exhausted: true,
+            ..Default::default()
+        };
+        assert!(t.begin_retry(true).is_ok());
+        assert_eq!(t.auto_retries, 5);
+        assert!(t.begin_retry(false).unwrap_err().contains("déjà en cours"));
+        t.end_retry();
+        // Une relance manuelle remet le compteur d'auto-retry à zéro.
+        assert!(t.begin_retry(false).is_ok());
+        assert_eq!(t.auto_retries, 0);
+        assert!(!t.auto_retry_exhausted);
+    }
+
+    #[test]
+    fn definitive_failure_rule() {
+        let dead = || Torrent {
+            state: TorrentState::Error,
+            availability: Availability::Unavailable,
+            ..Default::default()
+        };
+        let no_retry = ArrFailurePolicy {
+            auto_retry: false,
+            after: 3,
+        };
+        let retry = ArrFailurePolicy {
+            auto_retry: true,
+            after: 3,
+        };
+        // Sans relance automatique : définitif dès le premier échec.
+        assert!(dead().definitive_failure(no_retry));
+        // Avec relance automatique : seulement au seuil…
+        let mut t = dead();
+        t.auto_retries = 2;
+        assert!(!t.definitive_failure(retry));
+        t.auto_retries = 3;
+        assert!(t.definitive_failure(retry));
+        // … ou une fois le plafond atteint.
+        let mut t = dead();
+        t.auto_retry_exhausted = true;
+        assert!(t.definitive_failure(retry));
+
+        // Exclus : pause, relance en cours, erreur locale ou refus AllDebrid,
+        // torrent hors erreur.
+        let mut paused = dead();
+        paused.paused = true;
+        assert!(!paused.definitive_failure(no_retry));
+        let mut retrying = dead();
+        retrying.retrying = true;
+        assert!(!retrying.definitive_failure(no_retry));
+        for availability in [
+            Availability::Available,
+            Availability::Error,
+            Availability::Unknown,
+            Availability::DebridDownloading,
+        ] {
+            let mut t = dead();
+            t.availability = availability;
+            assert!(!t.definitive_failure(no_retry), "{availability:?}");
+        }
+        let mut fetching = dead();
+        fetching.state = TorrentState::Fetching;
+        assert!(!fetching.definitive_failure(no_retry));
+
+        // Option inactive : jamais masqué.
+        assert!(!dead().hidden_from_arr(None));
+        assert!(dead().hidden_from_arr(Some(no_retry)));
+
+        // Relance manuelle : compteur remis à zéro, le torrent redevient visible.
+        let mut t = dead();
+        t.auto_retries = 5;
+        assert!(t.hidden_from_arr(Some(retry)));
+        t.begin_retry(false).unwrap();
+        assert!(!t.hidden_from_arr(Some(retry)));
+        t.end_retry();
+        assert!(!t.hidden_from_arr(Some(retry)));
+    }
+
+    #[test]
+    fn exhaust_auto_retry_reports_once() {
+        let mut t = Torrent {
+            next_retry_at: Some(5),
+            ..Default::default()
+        };
+        assert!(t.exhaust_auto_retry());
+        assert!(t.auto_retry_exhausted);
+        assert_eq!(t.next_retry_at, None);
+        assert!(!t.exhaust_auto_retry());
+        // De nouveau prêt chez AllDebrid : le compteur repart de zéro.
+        t.auto_retries = MAX_AUTO_RETRIES;
+        t.debrid_ready();
+        assert_eq!(t.auto_retries, 0);
+        assert!(!t.auto_retry_exhausted);
+    }
+
+    #[test]
+    fn ad_warning_overrides_waiting_stage_label() {
+        let t = Torrent {
+            state: TorrentState::Fetching,
+            alldebrid_id: Some(1),
+            ad_warning: Some("Clé API AllDebrid refusée".into()),
+            ..Default::default()
+        };
+        assert_eq!(t.stage_label(), "Clé API AllDebrid refusée");
+    }
+
+    #[test]
+    fn failed_on_debrid_links_detects_unlock_errors() {
+        let mut t = Torrent {
+            error: Some("Déverrouillage impossible pour a.mkv : lien mort (LINK_DOWN)".into()),
+            files: vec![TorrentFile {
+                selected: true,
+                link_via: "alldebrid".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(t.failed_on_debrid_links());
+        t.files[0].link_via = "direct".into();
+        assert!(!t.failed_on_debrid_links());
+        t.files[0].link_via = "alldebrid".into();
+        t.error = Some("Disque plein".into());
+        assert!(!t.failed_on_debrid_links());
     }
 
     #[test]
@@ -1288,16 +1828,23 @@ mod tests {
             error: Some("x".into()),
             ..Default::default()
         };
+        t.availability = Availability::Unavailable;
         t.retry_file_listing();
         assert_eq!(t.state, TorrentState::Paused);
         assert!(t.error.is_none());
+        // Plus « indisponible » pendant le nouveau listage.
+        assert_eq!(t.availability, Availability::Unknown);
 
         let mut t = Torrent {
             state: TorrentState::Error,
             ad_ready: true,
+            files_fetched: true,
+            ready_on: Some(9),
+            seeders: Some(4),
             ad_downloaded: 5,
             ad_speed: 5,
             missing_ticks: 2,
+            missing_since: Some(3),
             next_retry_at: Some(1),
             retry_count: 1,
             ..Default::default()
@@ -1305,6 +1852,9 @@ mod tests {
         t.restart_on_debrid();
         assert_eq!(t.state, TorrentState::Fetching);
         assert!(!t.ad_ready);
+        // Préparation reprise de zéro : liens à relister, dates et pairs oubliés.
+        assert!(!t.files_fetched);
+        assert_eq!((t.ready_on, t.seeders, t.missing_since), (None, None, None));
         assert_eq!(t.ad_status, "Queued");
         assert_eq!(t.ad_status_code, 0);
         assert_eq!((t.ad_downloaded, t.ad_speed, t.missing_ticks), (0, 0, 0));
@@ -1349,5 +1899,46 @@ mod tests {
     fn timestamps_are_current_unix_seconds() {
         let ts = now();
         assert!(ts > 1_500_000_000);
+    }
+
+    #[test]
+    fn extraction_status_is_reset_by_complete_fail_and_pause() {
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            ..Default::default()
+        };
+        t.start_extraction();
+        assert!(t.is_extracting());
+        t.complete();
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_DONE_STATUS);
+
+        let mut t = Torrent::default();
+        t.start_extraction();
+        t.fail("Extraction impossible");
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_FAILED_STATUS);
+
+        let mut t = Torrent::default();
+        t.start_extraction();
+        t.suspend_extraction();
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_PENDING_STATUS);
+
+        // Un statut résiduel (arrêt pendant l'extraction) n'est pas une extraction en cours.
+        let t = Torrent {
+            ad_status: EXTRACTION_STATUS.into(),
+            state: TorrentState::Queued,
+            ..Default::default()
+        };
+        assert!(!t.is_extracting());
+
+        // Statut AllDebrid ordinaire : intact.
+        let mut t = Torrent {
+            ad_status: "Ready".into(),
+            ..Default::default()
+        };
+        t.complete();
+        assert_eq!(t.ad_status, "Ready");
     }
 }

@@ -1,8 +1,8 @@
 use crate::alldebrid::AdUserInfo;
-use crate::auth::{cookie_value, is_authenticated};
-use crate::config::{ConfigPatch, TokenChange, TokenUpdate};
+use crate::auth::{ClientIp, cookie_value, is_authenticated, verify_current_password};
+use crate::config::{ConfigError, ConfigPatch, TokenChange, TokenUpdate};
 use crate::manager::refresh_alldebrid_user;
-use crate::model::{Availability, Phase, Torrent, TorrentState, now};
+use crate::model::{ArrFailurePolicy, Availability, Phase, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::{AppState, LogEntry};
 use axum::Json;
@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
-    let authed = is_authenticated(&state, &headers).await;
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Json<Value> {
+    // Un Basic invalide compte comme un échec de connexion (même limitation que
+    // `/auth/login`) ; verrouillé, il répond simplement « non authentifié ».
+    let authed = is_authenticated(&state, &headers, &ip).await;
     let username = if authed {
         Some(state.config.read(|c| c.web_username.clone()).await)
     } else {
@@ -43,10 +49,13 @@ pub struct TorrentView {
     effective_size: u64,
     cloud_progress: f64,
     extracting: bool,
+    /// Échec définitif signalé à Sonarr/Radarr : le torrent est masqué de
+    /// l'API qBittorrent (option `report_failures_to_arr`).
+    reported_to_arr: bool,
 }
 
 impl TorrentView {
-    fn from_torrent(t: &Torrent) -> Self {
+    fn from_torrent(t: &Torrent, arr_policy: Option<ArrFailurePolicy>) -> Self {
         let files_total = t.files.iter().filter(|f| f.selected).count();
         let files_done = t
             .files
@@ -65,6 +74,7 @@ impl TorrentView {
             effective_size: t.effective_size(),
             cloud_progress: t.cloud_progress(),
             extracting: t.is_extracting(),
+            reported_to_arr: t.hidden_from_arr(arr_policy),
             torrent: t.clone(),
         }
     }
@@ -112,12 +122,15 @@ fn disk_space(path: &str) -> (u64, u64) {
 
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     let cfg = state.config.get().await;
+    let arr_policy = cfg.arr_failure_policy();
     let (mut views, counts, dl_speed, downloaded) = state
         .torrents
         .read(|ts| {
             let map: Vec<&Torrent> = ts.collect();
-            let views: Vec<TorrentView> =
-                map.iter().copied().map(TorrentView::from_torrent).collect();
+            let views: Vec<TorrentView> = map
+                .iter()
+                .map(|t| TorrentView::from_torrent(t, arr_policy))
+                .collect();
             let total = map.len();
             let downloading = map
                 .iter()
@@ -226,13 +239,14 @@ pub async fn statistics(
     // ~720 points maximum, jamais moins que la période d'échantillonnage (10 s).
     let bucket = (range / 720).max(10);
     let samples = state.stats.samples(since, bucket).await;
-    let (history, totals) = state.stats.history(since).await;
+    let (history, totals, period) = state.stats.history(since).await;
     Json(json!({
         "range": range,
         "bucket": bucket,
         "samples": samples,
         "history": history,
-        "totals": totals
+        "totals": totals,
+        "period": period
     }))
 }
 
@@ -248,6 +262,8 @@ pub struct SettingsView {
     listen_port: u16,
     web_username: String,
     web_password_set: bool,
+    /// Identifiants fournis par l'environnement : non modifiables depuis l'UI.
+    credentials_managed_by_env: bool,
     alldebrid_token_set: bool,
     alldebrid_token_hint: String,
     default_save_path: String,
@@ -260,6 +276,8 @@ pub struct SettingsView {
     add_paused_default: bool,
     auto_retry_unavailable: bool,
     auto_retry_interval_secs: u64,
+    report_failures_to_arr: bool,
+    report_failure_after: u32,
     data_dir: String,
     version: String,
     alldebrid_user: Option<AdUserInfo>,
@@ -297,6 +315,7 @@ async fn build_settings(state: &Arc<AppState>) -> SettingsView {
         listen_port: cfg.listen_port,
         web_username: cfg.web_username,
         web_password_set,
+        credentials_managed_by_env: state.config.credentials_locked(),
         alldebrid_token_set: !token.is_empty(),
         alldebrid_token_hint: hint,
         default_save_path: cfg.default_save_path,
@@ -309,6 +328,8 @@ async fn build_settings(state: &Arc<AppState>) -> SettingsView {
         add_paused_default: cfg.add_paused_default,
         auto_retry_unavailable: cfg.auto_retry_unavailable,
         auto_retry_interval_secs: cfg.auto_retry_interval_secs,
+        report_failures_to_arr: cfg.report_failures_to_arr,
+        report_failure_after: cfg.report_failure_after,
         data_dir: state.data_dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         alldebrid_user: user,
@@ -334,6 +355,8 @@ pub struct UpdateSettings {
     clear_alldebrid_token: Option<bool>,
     web_username: Option<String>,
     web_password: Option<String>,
+    /// Mot de passe actuel, exigé pour définir un nouveau mot de passe.
+    current_password: Option<String>,
     default_save_path: Option<String>,
     categories: Option<Vec<CategoryInput>>,
     max_concurrent_downloads: Option<usize>,
@@ -344,15 +367,42 @@ pub struct UpdateSettings {
     add_paused_default: Option<bool>,
     auto_retry_unavailable: Option<bool>,
     auto_retry_interval_secs: Option<u64>,
+    report_failures_to_arr: Option<bool>,
+    report_failure_after: Option<u32>,
     listen_addr: Option<String>,
     listen_port: Option<u16>,
 }
 
+/// Statut HTTP d'un échec d'écriture de la configuration : erreur de saisie
+/// (4xx) ou incident serveur (5xx).
+fn config_error_status(e: &ConfigError) -> StatusCode {
+    match e {
+        ConfigError::CredentialsLocked => StatusCode::CONFLICT,
+        e if e.is_validation() => StatusCode::BAD_REQUEST,
+        ConfigError::MissingCategory => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Réponse d'erreur `{ok: false, error}` pour un échec d'écriture de la configuration.
+fn config_error_response(e: &ConfigError) -> Response {
+    settings_error(config_error_status(e), e.to_string())
+}
+
+/// Réponse d'erreur `{ok: false, error}` des réglages.
+fn settings_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
+}
+
+/// Champs absents = inchangés. En cas d'échec (validation, persistance), rien
+/// n'est modifié et la réponse est un 4xx/5xx `{ok: false, error}`.
 pub async fn settings_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(upd): Json<UpdateSettings>,
-) -> Json<SettingsView> {
+) -> Response {
+    // Pas de 401/403 ici : l'interface les interprète comme une session expirée.
+    let new_password = upd.web_password.as_deref().is_some_and(|p| !p.is_empty());
     let alldebrid_token = if upd.clear_alldebrid_token == Some(true) {
         Some(TokenUpdate::Clear)
     } else {
@@ -374,9 +424,37 @@ pub async fn settings_update(
         add_paused_default: upd.add_paused_default,
         auto_retry_unavailable: upd.auto_retry_unavailable,
         auto_retry_interval_secs: upd.auto_retry_interval_secs,
+        report_failures_to_arr: upd.report_failures_to_arr,
+        report_failure_after: upd.report_failure_after,
         listen_addr: upd.listen_addr,
         listen_port: upd.listen_port,
     };
+    if state.config.patch_touches_locked_credentials(&patch).await {
+        state.log(
+            "WARN",
+            "Modification des identifiants refusée : ils sont gérés par l'environnement",
+        );
+        return settings_error(
+            StatusCode::CONFLICT,
+            crate::config::ConfigError::CredentialsLocked.to_string(),
+        );
+    }
+    if new_password {
+        let current = upd.current_password.unwrap_or_default();
+        if current.is_empty() {
+            return settings_error(
+                StatusCode::BAD_REQUEST,
+                "Indiquez le mot de passe actuel pour en définir un nouveau",
+            );
+        }
+        if !verify_current_password(&state, &current).await {
+            state.log(
+                "WARN",
+                "Changement de mot de passe refusé : mot de passe actuel incorrect",
+            );
+            return settings_error(StatusCode::BAD_REQUEST, "Mot de passe actuel incorrect");
+        }
+    }
     match state.config.apply(patch).await {
         Ok(changes) => {
             if changes.credentials_changed {
@@ -402,13 +480,21 @@ pub async fn settings_update(
                 None => {}
             }
         }
-        Err(e) => state.log("ERROR", e.to_string()),
+        Err(e) => {
+            if !e.is_validation() {
+                state.log(
+                    "ERROR",
+                    format!("Enregistrement des réglages impossible : {e}"),
+                );
+            }
+            return config_error_response(&e);
+        }
     }
     state.log("INFO", "Réglages mis à jour");
     // Les catégories font partie de `sync/maindata` : nouvelle révision.
     state.torrents.touch();
     state.notify_worker();
-    Json(build_settings(&state).await)
+    Json(build_settings(&state).await).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -483,11 +569,19 @@ pub async fn pin_start(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
 }
 
+/// Vérifie le code PIN en attente. En cas d'erreur, `pending` indique si le
+/// code reste valable (erreur passagère : l'interface continue d'interroger)
+/// ou s'il est abandonné (`PIN_*`, expiration, aucun code en attente).
 pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
     let Some(pending) = state.ad_account.pending_pin() else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "Aucun code PIN en attente"})),
+            Json(json!({
+                "ok": false,
+                "pending": false,
+                "code": "NO_PENDING_PIN",
+                "error": "Aucun code PIN en attente"
+            })),
         )
             .into_response();
     };
@@ -501,7 +595,22 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
                         ..Default::default()
                     };
                     if let Err(e) = state.config.apply(patch).await {
-                        state.log("ERROR", e.to_string());
+                        // Jeton non enregistré : la liaison a échoué.
+                        state.ad_account.clear_pin();
+                        state.log(
+                            "ERROR",
+                            format!("Enregistrement du jeton AllDebrid impossible : {e}"),
+                        );
+                        return (
+                            config_error_status(&e),
+                            Json(json!({
+                                "ok": false,
+                                "activated": true,
+                                "pending": false,
+                                "error": e.to_string()
+                            })),
+                        )
+                            .into_response();
                     }
                     state.ad_account.clear_pin();
                     state.log("INFO", "Compte AllDebrid lié via le code PIN");
@@ -515,9 +624,11 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
                     }))
                     .into_response();
                 }
+                state.ad_account.clear_pin();
                 return Json(json!({
                     "ok": false,
                     "activated": true,
+                    "pending": false,
                     "error": "AllDebrid n'a pas retourné de jeton API"
                 }))
                 .into_response();
@@ -530,12 +641,18 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
             .into_response()
         }
         Err(e) => {
-            if e.code.starts_with("PIN_") {
+            let abandoned = e.code.starts_with("PIN_");
+            if abandoned {
                 state.ad_account.clear_pin();
             }
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": e.to_string()})),
+                Json(json!({
+                    "ok": false,
+                    "pending": !abandoned,
+                    "code": e.code,
+                    "error": e.to_string()
+                })),
             )
                 .into_response()
         }
@@ -593,16 +710,17 @@ pub async fn ui_add_torrent(
     } else {
         StatusCode::BAD_REQUEST
     };
-    (
-        status,
-        Json(json!({
-            "ok": ok,
-            "added": hashes.len(),
-            "hashes": hashes,
-            "errors": errors
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "ok": ok,
+        "added": hashes.len(),
+        "hashes": hashes,
+        "errors": errors
+    });
+    if !errors.is_empty() {
+        // Motif lisible, pour les clients qui ne lisent que `error`.
+        body["error"] = Value::String(errors.join(" · "));
+    }
+    (status, Json(body)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -810,6 +928,63 @@ mod tests {
         let samples = v["samples"].as_array().unwrap();
         assert_eq!(samples.len(), 1);
         assert!(samples[0]["speed_max"].as_u64().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_failures_settings_and_dashboard_flag() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failures_to_arr"], false);
+        assert_eq!(v["report_failure_after"], 3);
+
+        let mut dead = torrent(&"d".repeat(40), "dead");
+        dead.state = TorrentState::Error;
+        dead.availability = Availability::Unavailable;
+        app.state.torrents.insert(dead).await;
+        let flag = || async {
+            let resp = send(&router, get_req("/api/ui/dashboard", Some(&cookie))).await;
+            body_json(resp).await["torrents"][0]["reported_to_arr"].clone()
+        };
+        assert_eq!(flag().await, false);
+
+        // Bornes : 0 → 1 ; au-delà du plafond de relances → plafond.
+        let rid = app.state.torrents.revision();
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"report_failures_to_arr": true, "report_failure_after": 0}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failures_to_arr"], true);
+        assert_eq!(v["report_failure_after"], 1);
+        // Changement de visibilité côté qBittorrent : nouvelle révision.
+        assert_ne!(app.state.torrents.revision(), rid);
+        // Relance automatique désactivée : échec définitif immédiat.
+        assert_eq!(flag().await, true);
+
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"report_failure_after": 999, "auto_retry_unavailable": true}),
+            ),
+        )
+        .await;
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failure_after"], crate::model::MAX_AUTO_RETRIES);
+        // Relance automatique active, aucune relance encore tentée : visible.
+        assert_eq!(flag().await, false);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1111,9 +1286,11 @@ mod tests {
         );
 
         // Suppression du jeton, mot de passe et valeurs ignorées
+        let new_password = format!("{}-nouveau", test_password());
         let payload = json!({
             "clear_alldebrid_token": true,
-            "web_password": "secret",
+            "web_password": new_password,
+            "current_password": test_password(),
             "listen_addr": "   ",
             "listen_port": 0
         });
@@ -1132,11 +1309,11 @@ mod tests {
             let cfg = app.state.config.get().await;
             assert!(cfg.alldebrid_token.is_empty());
             assert!(cfg.web_password.is_empty());
-            assert!(cfg.verify_web_password("secret"));
+            assert!(cfg.verify_web_password(&new_password));
             assert!(!cfg.verify_web_password(test_password()));
         }
         let raw_config = std::fs::read_to_string(app.dir.child("config.json")).unwrap();
-        assert!(!raw_config.contains("secret"));
+        assert!(!raw_config.contains(&new_password));
         assert!(raw_config.contains("$argon2"));
     }
 
@@ -1148,6 +1325,7 @@ mod tests {
         let current_cookie = app.session_cookie().await;
         let other_cookie = app.session_cookie().await;
         assert_ne!(current_cookie, other_cookie);
+        let new_password = format!("{}-nouveau", test_password());
         // Avant changement : les deux sessions sont valides.
         assert_eq!(
             send(&router, get_req("/api/ui/me", Some(&other_cookie)))
@@ -1161,7 +1339,7 @@ mod tests {
             post_json(
                 "/api/ui/settings",
                 Some(&current_cookie),
-                &json!({"web_password": "nouveau-mot-de-passe"}),
+                &json!({"web_password": new_password, "current_password": test_password()}),
             ),
         )
         .await;
@@ -1194,11 +1372,140 @@ mod tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "nouveau-mot-de-passe")],
+                &[("username", "admin"), ("password", new_password.as_str())],
             ),
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn password_change_requires_current_password_and_min_length() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let new_password = format!("{}-nouveau", test_password());
+        let wrong = format!("{}-faux", test_password());
+        let short: String = "z".repeat(crate::config::MIN_PASSWORD_LEN - 1);
+
+        let cases = [
+            (json!({"web_password": new_password}), "mot de passe actuel"),
+            (
+                json!({"web_password": new_password, "current_password": wrong}),
+                "Mot de passe actuel incorrect",
+            ),
+            (
+                json!({"web_password": short, "current_password": test_password()}),
+                "au moins",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let resp = send(
+                &router,
+                post_json("/api/ui/settings", Some(&cookie), &payload),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{payload}");
+            let v = body_json(resp).await;
+            assert!(v["error"].as_str().unwrap().contains(expected), "{v}");
+        }
+        assert!(
+            app.state
+                .config
+                .read(|c| c.verify_web_password(test_password()))
+                .await
+        );
+
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"web_password": new_password, "current_password": test_password()}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            app.state
+                .config
+                .read(|c| c.verify_web_password(&new_password))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credentials_managed_by_env_are_locked_in_settings() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await["credentials_managed_by_env"], false);
+
+        app.state.config.set_credentials_locked(true);
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await["credentials_managed_by_env"], true);
+
+        let new_password = format!("{}-nouveau", test_password());
+        for payload in [
+            json!({"web_username": "root"}),
+            json!({"web_password": new_password, "current_password": test_password()}),
+        ] {
+            let resp = send(
+                &router,
+                post_json("/api/ui/settings", Some(&cookie), &payload),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let v = body_json(resp).await;
+            assert!(v["error"].as_str().unwrap().contains("AD_ADMIN_USERNAME"));
+        }
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.web_username, "admin");
+        assert!(cfg.verify_web_password(test_password()));
+
+        // Le formulaire complet (identifiant inchangé, sans mot de passe) passe.
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"web_username": "admin", "exclude_samples": true}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["exclude_samples"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_listen_addr_is_rejected_with_clear_error() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"listen_addr": "mon-serveur", "listen_port": 4000}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("Adresse d'écoute invalide")
+        );
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.listen_addr, "127.0.0.1");
+        assert_eq!(cfg.listen_port, crate::config::DEFAULT_LISTEN_PORT);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1377,6 +1684,7 @@ mod tests {
         assert_eq!(v["added"], 1);
         assert_eq!(v["hashes"][0], h1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 0);
+        assert!(v.get("error").is_none());
         let t = app.state.torrents.get(&h1).await.unwrap();
         assert_eq!(t.save_path, tv_dir);
         assert_eq!(t.category, "tv");
@@ -1399,6 +1707,8 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["added"], 1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+        // Succès partiel : le motif de l'échec reste lisible.
+        assert_eq!(v["error"], v["errors"][0]);
         let t = app.state.torrents.get(&h2).await.unwrap();
         assert!(t.paused);
         assert_eq!(t.state, TorrentState::Paused);
@@ -1417,6 +1727,9 @@ mod tests {
         assert_eq!(v["ok"], false);
         assert_eq!(v["added"], 0);
         assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+        // `error` reprend le motif (lu par les clients qui ignorent `errors`).
+        assert!(!v["error"].as_str().unwrap().is_empty());
+        assert_eq!(v["error"], v["errors"][0]);
 
         let resp = send(
             &router,
@@ -1486,5 +1799,184 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["ok"], false);
         assert!(v["error"].is_string());
+    }
+
+    /// Fait échouer toute écriture de la configuration en base (disque plein,
+    /// base verrouillée…), sans toucher aux sessions.
+    fn break_config_persistence(app: &TestApp) {
+        let conn = rusqlite::Connection::open(app.dir.child("data.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_config_insert BEFORE INSERT ON app_config
+             BEGIN SELECT RAISE(ABORT, 'écriture refusée'); END;
+             CREATE TRIGGER fail_config_update BEFORE UPDATE ON app_config
+             BEGIN SELECT RAISE(ABORT, 'écriture refusée'); END;",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_update_reports_failures_and_keeps_absent_fields() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let tv_dir = app.dir.child("tv").to_string_lossy().to_string();
+        app.state.config.set_category("tv", &tv_dir).await.unwrap();
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        // Champ absent = inchangé : une modification isolée ne touche pas aux
+        // catégories créées entre-temps (ex. par Sonarr via createCategory).
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"exclude_samples": true}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["exclude_samples"], true);
+        assert_eq!(v["categories"][0]["name"], "tv");
+
+        // Échec de persistance : 500 + message, configuration inchangée.
+        break_config_persistence(&app);
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"exclude_samples": false, "categories": []}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], false);
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("Sauvegarde de la configuration impossible")
+        );
+        let cfg = app.state.config.get().await;
+        assert!(cfg.exclude_samples);
+        assert!(cfg.categories.contains_key("tv"));
+        let logs = app.state.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.level == "ERROR" && l.message.contains("Enregistrement des réglages"))
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.message.contains("Réglages mis à jour"))
+                .count(),
+            1,
+            "l'échec n'est pas journalisé comme un succès"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pin_check_distinguishes_transient_errors_and_failed_linking() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        crate::test_support::clear_ad_token(&app.state).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        let resp = send(
+            &router,
+            post_empty("/api/ui/alldebrid/pin/check", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(v["pending"], false);
+        assert_eq!(v["code"], "NO_PENDING_PIN");
+
+        let resp = send(
+            &router,
+            post_empty("/api/ui/alldebrid/pin/start", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Erreur passagère (hors PIN_*) : le code reste en attente.
+        mock.with_inner(|s| {
+            s.pin_error = Some(("MAINTENANCE".into(), "maintenance en cours".into()));
+        });
+        let resp = send(
+            &router,
+            post_empty("/api/ui/alldebrid/pin/check", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["pending"], true);
+        assert_eq!(v["code"], "MAINTENANCE");
+        assert!(app.state.ad_account.pending_pin().is_some());
+
+        // Code validé mais jeton impossible à enregistrer : échec explicite.
+        mock.with_inner(|s| {
+            s.pin_error = None;
+            s.pin_activated = true;
+        });
+        break_config_persistence(&app);
+        let resp = send(
+            &router,
+            post_empty("/api/ui/alldebrid/pin/check", Some(&cookie)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let v = body_json(resp).await;
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["activated"], true);
+        assert_eq!(v["pending"], false);
+        assert!(v["error"].as_str().unwrap().contains("Sauvegarde"));
+        assert!(app.state.config.get().await.alldebrid_token.is_empty());
+        assert!(app.state.ad_account.pending_pin().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn statistics_exposes_period_totals_and_downloading_samples() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        let mut old = torrent(&"c".repeat(40), "old");
+        old.state = TorrentState::Completed;
+        old.size = 10;
+        old.completion_on = Some(now() - 10 * 86_400);
+        app.state.stats.record_completion(&old).await;
+        let mut recent = torrent(&"d".repeat(40), "recent");
+        recent.state = TorrentState::Completed;
+        recent.size = 20;
+        recent.completion_on = Some(now() - 60);
+        app.state.stats.record_completion(&recent).await;
+
+        let mut dl = torrent(&"e".repeat(40), "dl");
+        dl.state = TorrentState::Downloading;
+        insert(&app, dl).await;
+        let mut q = torrent(&"f".repeat(40), "queued");
+        q.state = TorrentState::Queued;
+        insert(&app, q).await;
+        app.state.record_stats_sample().await;
+
+        let resp = send(
+            &router,
+            get_req("/api/ui/statistics?range=86400", Some(&cookie)),
+        )
+        .await;
+        let v = body_json(resp).await;
+        assert_eq!(v["period"]["count"], 1);
+        assert_eq!(v["period"]["bytes"], 20);
+        assert_eq!(v["period"]["truncated"], false);
+        assert_eq!(v["totals"]["count"], 2);
+        let s = &v["samples"][0];
+        assert_eq!(s["downloading"], 1);
+        assert_eq!(s["queued"], 1);
+        assert_eq!(s["active"], 1, "la file n'est pas comptée comme active");
     }
 }

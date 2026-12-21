@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dashboard, Notify, Settings, Statistics, View } from "../types";
-import { fmtSpeed, json, useInterval } from "../lib";
+import { fmtSpeed, isNetworkError, json, useInterval, useSingleFlight } from "../lib";
 import { Icon } from "./Icon";
 import { Login } from "./Login";
 import { LogsView } from "./Logs";
@@ -21,6 +21,8 @@ const NAV: { id: View; label: string; icon: string }[] = [
 ];
 
 const HISTORY_WINDOW = 15 * 60;
+/** Échecs réseau consécutifs avant d’afficher le bandeau « Serveur injoignable ». */
+const OFFLINE_AFTER = 2;
 
 function viewFromHash(): View {
   const h = window.location.hash.replace("#/", "");
@@ -37,7 +39,12 @@ export function App() {
   const [speed, setSpeed] = useState<SpeedPoint[]>([]);
   const [add, setAdd] = useState<{ open: boolean; magnet?: string; files?: File[] }>({ open: false });
   const [dragging, setDragging] = useState(false);
+  const [offline, setOffline] = useState(false);
   const toastId = useRef(0);
+  const networkFailures = useRef(0);
+  const lastPollError = useRef<string | null>(null);
+  const dashboardFlight = useSingleFlight();
+  const settingsFlight = useSingleFlight();
 
   const setView = (v: View) => {
     setViewState(v);
@@ -50,32 +57,59 @@ export function App() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), tone === "error" ? 6500 : 3800);
   }, []);
 
+  /** Le serveur a répondu : on retire le bandeau « injoignable ». */
+  const markOnline = useCallback(() => {
+    networkFailures.current = 0;
+    setOffline(false);
+  }, []);
+
+  /**
+   * Erreurs réseau : pas de toast (un par requête en échec, toutes les 1,8 s),
+   * mais un bandeau unique après plusieurs échecs consécutifs.
+   */
   const onError = useCallback(
     (e: any) => {
       if (e?.message === "SESSION") setAuthenticated(false);
-      else notify(e?.message || "Erreur inattendue", "error");
+      else if (isNetworkError(e)) {
+        networkFailures.current++;
+        if (networkFailures.current >= OFFLINE_AFTER) setOffline(true);
+      } else notify(e?.message || "Erreur inattendue", "error");
     },
     [notify],
   );
 
-  const loadDashboard = useCallback(async () => {
-    try {
-      const d = await json<Dashboard>("/api/ui/dashboard");
+  /**
+   * Charge le tableau de bord. Une seule requête de polling en vol ; un
+   * rechargement explicite (après une action) passe devant et rend périmée la
+   * réponse en cours, qui est alors ignorée.
+   */
+  const loadDashboard = useCallback(
+    async ({ poll = false } = {}) => {
+      const r = await dashboardFlight(() => json<Dashboard>("/api/ui/dashboard"), { skipIfBusy: poll });
+      if (r.status === "stale") return;
+      if (r.status === "error") {
+        const message = (r.error as Error)?.message || "";
+        // En polling, une même erreur serveur n’est signalée qu’une fois.
+        if (poll && !isNetworkError(r.error) && message === lastPollError.current) return;
+        if (!isNetworkError(r.error)) lastPollError.current = message;
+        onError(r.error);
+        return;
+      }
+      lastPollError.current = null;
+      markOnline();
+      const d = r.value;
       setDashboard(d);
       const now = Math.floor(Date.now() / 1000);
       setSpeed((s) => [...s.filter((p) => p.ts > now - HISTORY_WINDOW), { ts: now, v: d.overview.dl_speed }]);
-    } catch (e) {
-      onError(e);
-    }
-  }, [onError]);
+    },
+    [onError, markOnline, dashboardFlight],
+  );
 
   const loadSettings = useCallback(async () => {
-    try {
-      setSettings(await json<Settings>("/api/ui/settings"));
-    } catch (e) {
-      onError(e);
-    }
-  }, [onError]);
+    const r = await settingsFlight(() => json<Settings>("/api/ui/settings"));
+    if (r.status === "ok") setSettings(r.value);
+    else if (r.status === "error") onError(r.error);
+  }, [onError, settingsFlight]);
 
   useEffect(() => {
     json<{ authenticated: boolean; username?: string }>("/api/ui/me")
@@ -100,7 +134,13 @@ export function App() {
       .catch(() => {});
   }, [authenticated]);
 
-  useInterval(loadDashboard, authenticated ? 1800 : null);
+  useInterval(() => loadDashboard({ poll: true }), authenticated ? 1800 : null);
+
+  // Réglages relus à chaque ouverture de la vue : Sonarr/Radarr ont pu créer
+  // des catégories entre-temps, qu’un enregistrement ne doit pas effacer.
+  useEffect(() => {
+    if (authenticated && view === "settings") loadSettings();
+  }, [authenticated, view, loadSettings]);
 
   useEffect(() => {
     const onHash = () => setViewState(viewFromHash());
@@ -202,6 +242,7 @@ export function App() {
   async function logout() {
     await fetch("/api/v2/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
     setAuthenticated(false);
+    setOffline(false);
     setDashboard(null);
     setSettings(null);
   }
@@ -295,6 +336,14 @@ export function App() {
       </aside>
 
       <main id="main" className="main" tabIndex={-1}>
+        {offline && (
+          <div className="setup-banner setup-banner-error" role="alert">
+            <Icon name="alert" />
+            <span>
+              <strong>Serveur injoignable.</strong> Les données affichées ne sont plus à jour ; nouvel essai automatique.
+            </span>
+          </div>
+        )}
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={view}
@@ -310,7 +359,7 @@ export function App() {
                   dashboard={dashboard}
                   speed={speed}
                   settings={settings}
-                  onReload={loadDashboard}
+                  onReload={() => loadDashboard()}
                   onToast={notify}
                   onAdd={() => setAdd({ open: true })}
                   onGoSettings={() => setView("settings")}

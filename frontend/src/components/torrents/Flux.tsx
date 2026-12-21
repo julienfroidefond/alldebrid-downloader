@@ -9,7 +9,10 @@ import type { Filter } from "./filter";
 export function Flux({ dashboard, speed, onFilter }: { dashboard: Dashboard; speed: SpeedPoint[]; onFilter: (f: Filter) => void }) {
   const o = dashboard.overview;
   const pending = dashboard.torrents.filter((t) => ["local", "cloud", "waiting"].includes(phaseOf(t)));
+  // Reste à écrire sur le disque, d’après la taille sélectionnée (fichiers
+  // retenus par le filtre d’extensions, `effective_size`) et non la taille totale.
   const remaining = pending.reduce((s, t) => s + Math.max(0, sizeOf(t) - (t.downloaded || 0)), 0);
+  // Estimation au débit actuel : n’inclut pas la préparation chez AllDebrid.
   const eta = o.dl_speed > 0 && remaining > 0 ? remaining / o.dl_speed : null;
   const used = o.total_space ? o.total_space - o.free_space : 0;
   const tight = o.free_space > 0 && remaining > o.free_space * 0.9;
@@ -51,10 +54,12 @@ export function Flux({ dashboard, speed, onFilter }: { dashboard: Dashboard; spe
         <div className="flux-sub">
           {live && eta ? (
             <>
-              File terminée dans <strong>{fmtDuration(eta)}</strong> · {fmtBytes(remaining)} restants
+              <span title="Estimation au débit actuel, sur la taille des fichiers sélectionnés ; hors préparation chez AllDebrid">
+                File terminée dans <strong>~{fmtDuration(eta)}</strong> au débit actuel · {fmtBytes(remaining)} sélectionnés restants
+              </span>
             </>
           ) : remaining > 0 ? (
-            <>{fmtBytes(remaining)} en attente</>
+            <>{fmtBytes(remaining)} sélectionnés en attente</>
           ) : lastDone ? (
             <>
               Dernier terminé {ago(lastDone.completion_on)} : <span className="ellipsis">{lastDone.name}</span>

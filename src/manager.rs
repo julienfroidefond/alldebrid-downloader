@@ -1,9 +1,9 @@
-use crate::alldebrid::{AdMagnetStatus, magnet_error_message};
+use crate::alldebrid::{AdError, AdMagnetStatus, magnet_error_message};
 use crate::downloader::spawn_download;
 use crate::downloads::Refused;
 use crate::files_plan::{apply_file_selection, flatten_ad_files, plan_paths};
-use crate::model::{Availability, Torrent, TorrentState, now};
-use crate::ops::retry_torrent;
+use crate::model::{Availability, MAX_AUTO_RETRIES, Torrent, TorrentState, now};
+use crate::ops::auto_retry_torrent;
 use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +63,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
             auto_retry(&state).await;
             last_retry_scan = Instant::now();
         }
+        sync_arr_failure_reports(&state).await;
         schedule(&state).await;
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_tick).as_secs_f64().max(0.1);
@@ -81,6 +82,56 @@ pub async fn manager_loop(state: Arc<AppState>) {
             _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
         }
     }
+}
+
+/// Erreur d'authentification AllDebrid (clé révoquée, bloquée…).
+fn is_auth_error(e: &AdError) -> bool {
+    e.code.starts_with("AUTH_")
+}
+
+/// Torrent bloqué tant qu'AllDebrid ne répond pas (préparation ou listage).
+fn waits_on_debrid(t: &Torrent) -> bool {
+    matches!(
+        t.state,
+        TorrentState::Fetching | TorrentState::Queued | TorrentState::Paused
+    ) && ((t.alldebrid_id.is_some() && !t.ad_ready) || (t.ad_ready && !t.files_fetched))
+}
+
+/// Clé API refusée en cours de route : les torrents en attente d'AllDebrid
+/// affichent la raison du blocage (sans passer en erreur définitive).
+async fn flag_auth_problem(state: &Arc<AppState>, e: &AdError) {
+    let msg = format!(
+        "Clé API AllDebrid refusée ({}) : vérifiez-la dans les paramètres",
+        e.code
+    );
+    state
+        .torrents
+        .update_all(|t| {
+            if waits_on_debrid(t) && t.ad_warning.as_deref() != Some(msg.as_str()) {
+                t.ad_warning = Some(msg.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+}
+
+/// AllDebrid répond de nouveau : les avertissements transitoires sont retirés.
+async fn clear_ad_warnings(state: &Arc<AppState>) {
+    state
+        .torrents
+        .update_all(|t| t.ad_warning.take().is_some())
+        .await;
+}
+
+/// Échéance de la prochaine relance automatique, si l'option est active.
+async fn next_auto_retry_at(state: &Arc<AppState>) -> Option<i64> {
+    let (enabled, interval) = state
+        .config
+        .read(|c| (c.auto_retry_unavailable, c.auto_retry_interval_secs))
+        .await;
+    enabled.then(|| now() + interval as i64)
 }
 
 async fn poll_ad(state: &Arc<AppState>) {
@@ -116,9 +167,13 @@ async fn poll_ad(state: &Arc<AppState>) {
     let statuses = match ad.magnet_status_all().await {
         Ok(list) => {
             state.ad_account.clear_error();
+            clear_ad_warnings(state).await;
             list
         }
         Err(e) => {
+            if is_auth_error(&e) {
+                flag_auth_problem(state, &e).await;
+            }
             state.log_once_ad_error(&e.to_string());
             return;
         }
@@ -146,6 +201,9 @@ async fn poll_ad(state: &Arc<AppState>) {
                 if e.code == "MAGNET_INVALID_ID" {
                     mark_missing_tick(state, &h).await;
                 } else {
+                    if is_auth_error(&e) {
+                        flag_auth_problem(state, &e).await;
+                    }
                     state.log_once_ad_error(&e.to_string());
                 }
             }
@@ -154,9 +212,13 @@ async fn poll_ad(state: &Arc<AppState>) {
 }
 
 async fn mark_missing_tick(state: &Arc<AppState>, h: &TorrentHandle) {
+    let retry_at = next_auto_retry_at(state).await;
+    let now_ts = now();
     let became_unavailable = state
         .torrents
-        .update(h, |t| t.missing_tick().then(|| t.name.clone()))
+        .update(h, |t| {
+            t.missing_tick(now_ts, retry_at).then(|| t.name.clone())
+        })
         .await
         .flatten();
     if let Some(name) = became_unavailable {
@@ -169,13 +231,13 @@ async fn mark_missing_tick(state: &Arc<AppState>, h: &TorrentHandle) {
 
 async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetStatus) {
     let cfg = state.config.get().await;
-    let code = st.status_code.unwrap_or(0);
     let status_str = st.status.clone().unwrap_or_default();
+    let now_ts = now();
 
     let outcome = state
         .torrents
         .update_deferred(h, |t| {
-            t.missing_ticks = 0;
+            t.found_on_debrid();
             if let Some(fname) = st.filename.as_deref() {
                 let fname = fname.trim();
                 if !fname.is_empty() && !fname.eq_ignore_ascii_case("noname") {
@@ -197,6 +259,21 @@ async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetSta
             if let Some(seed) = st.seeders {
                 t.seeders = Some(seed);
             }
+            // Sans `statusCode`, l'état est inconnu (et non « en préparation ») :
+            // le torrent garde son état, puis passe en erreur après un délai.
+            let Some(code) = st.status_code else {
+                t.ad_status = if status_str.trim().is_empty() {
+                    "Statut AllDebrid inconnu".to_string()
+                } else {
+                    status_str.clone()
+                };
+                let failed = t.unknown_debrid_status(now_ts);
+                return (
+                    None,
+                    failed.then(|| (t.name.clone(), "statut AllDebrid inconnu".to_string())),
+                );
+            };
+            t.status_unknown_since = None;
             t.ad_status = if status_str.trim().is_empty() {
                 format!("Code {code}")
             } else {
@@ -218,7 +295,7 @@ async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetSta
                     let msg = magnet_error_message(code, status_str.trim());
                     let retry_at = cfg
                         .auto_retry_unavailable
-                        .then(|| now() + cfg.auto_retry_interval_secs as i64);
+                        .then(|| now_ts + cfg.auto_retry_interval_secs as i64);
                     t.debrid_failed(msg.clone(), unavailable, retry_at);
                     (None, Some((t.name.clone(), msg)))
                 }
@@ -277,6 +354,7 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
         let Some(id) = t.alldebrid_id else { continue };
         match ad.magnet_files(id).await {
             Ok(nodes) => {
+                clear_ad_warnings(state).await;
                 let mut files = Vec::new();
                 flatten_ad_files(nodes, "", &mut files);
                 if files.is_empty() {
@@ -319,6 +397,9 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
                     )
                     .await;
                 } else {
+                    if is_auth_error(&e) {
+                        flag_auth_problem(state, &e).await;
+                    }
                     state.log_once_ad_error(&format!("Récupération des fichiers : {e}"));
                 }
             }
@@ -326,11 +407,15 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
     }
 }
 
+/// Listage impossible (magnet expiré, liste vide) : le torrent devient
+/// indisponible et n'est plus considéré prêt, pour que la relance remonte au
+/// magnet. La prochaine relance automatique est programmée si l'option est active.
 async fn fail_files_fetch(state: &Arc<AppState>, t: &Torrent, msg: String) {
+    let retry_at = next_auto_retry_at(state).await;
     state
         .torrents
         .update_deferred(&TorrentHandle::of(t), |cur| {
-            cur.mark_unavailable(msg.clone())
+            cur.files_listing_failed(msg.clone(), retry_at)
         })
         .await;
     state.log(
@@ -343,30 +428,20 @@ async fn schedule(state: &Arc<AppState>) {
     let cfg = state.config.get().await;
     let max = cfg.max_concurrent_downloads;
     let token = cfg.alldebrid_token.trim().to_string();
-    if token.is_empty() {
-        let has_direct_job = state
-            .torrents
-            .read(|mut ts| {
-                ts.any(|t| {
-                    t.state == TorrentState::Queued
-                        && !t.paused
-                        && t.ad_ready
-                        && t.files_fetched
-                        && !t.files.is_empty()
-                        && t.files.iter().all(|file| file.link_via == "direct")
-                })
-            })
-            .await;
-        if !has_direct_job {
-            return;
-        }
-    }
+    // Sans jeton, seuls les jobs dont tous les fichiers sont des liens directs
+    // peuvent démarrer (les autres doivent être déverrouillés par AllDebrid).
+    let has_token = !token.is_empty();
     let mut candidates: Vec<(i64, TorrentHandle, String)> = state
         .torrents
         .read(|ts| {
-            ts.filter(|t| t.can_start())
-                .map(|t| (t.added_on, TorrentHandle::of(t), t.name.clone()))
-                .collect()
+            ts.filter(|t| {
+                t.can_start()
+                    && (has_token
+                        || (!t.files.is_empty()
+                            && t.files.iter().all(|file| file.link_via == "direct")))
+            })
+            .map(|t| (t.added_on, TorrentHandle::of(t), t.name.clone()))
+            .collect()
         })
         .await;
     candidates.sort_by_key(|c| c.0);
@@ -418,34 +493,114 @@ async fn update_speeds(state: &Arc<AppState>, dt: f64, last: &mut HashMap<String
     last.retain(|h, _| active_hashes.contains(h));
 }
 
+/// Signalement des échecs aux *arr : met à jour le drapeau
+/// `arr_failure_reported` des torrents dont la visibilité côté API qBittorrent
+/// a changé (nouvelle révision pour `sync/maindata`) et journalise une seule
+/// fois chaque torrent qui devient masqué.
+pub(crate) async fn sync_arr_failure_reports(state: &Arc<AppState>) {
+    let policy = state.config.read(|c| c.arr_failure_policy()).await;
+    let stale: Vec<(TorrentHandle, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| t.hidden_from_arr(policy) != t.arr_failure_reported)
+                .map(|t| (TorrentHandle::of(t), t.name.clone()))
+                .collect()
+        })
+        .await;
+    for (h, name) in stale {
+        let newly_hidden = state
+            .torrents
+            .update_deferred(&h, |t| {
+                let hidden = t.hidden_from_arr(policy);
+                let was = std::mem::replace(&mut t.arr_failure_reported, hidden);
+                hidden && !was
+            })
+            .await
+            .unwrap_or(false);
+        if newly_hidden {
+            state.log(
+                "INFO",
+                format!(
+                    "Échec définitif de « {name} » signalé aux *arr : torrent retiré de l'API qBittorrent (toujours visible ici)"
+                ),
+            );
+        }
+    }
+}
+
+/// Relance automatique des torrents indisponibles. Une échéance absente
+/// (échec pendant une pause, antérieur à l'activation de l'option, listage
+/// impossible…) vaut « due maintenant ». Au-delà de [`MAX_AUTO_RETRIES`]
+/// relances consécutives, plus aucune relance n'est programmée.
+///
+/// Un torrent déjà signalé en échec aux *arr (masqué de l'API qBittorrent)
+/// n'est plus relancé automatiquement : Sonarr/Radarr cherchent une autre
+/// version, et une relance réussie ferait réapparaître un téléchargement
+/// qu'ils ont abandonné. Seule une relance manuelle le remet en circuit.
 async fn auto_retry(state: &Arc<AppState>) {
     let cfg = state.config.get().await;
     if !cfg.auto_retry_unavailable {
         return;
     }
     let now_ts = now();
+    let arr_policy = cfg.arr_failure_policy();
+    let eligible = |t: &Torrent| {
+        t.availability == Availability::Unavailable
+            && !t.paused
+            && t.state == TorrentState::Error
+            && !t.retrying
+            && !t.hidden_from_arr(arr_policy)
+    };
+    let exhausted: Vec<(TorrentHandle, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| {
+                eligible(t) && t.auto_retries >= MAX_AUTO_RETRIES && !t.auto_retry_exhausted
+            })
+            .map(|t| (TorrentHandle::of(t), t.name.clone()))
+            .collect()
+        })
+        .await;
+    for (h, name) in exhausted {
+        let first = state
+            .torrents
+            .update(&h, Torrent::exhaust_auto_retry)
+            .await
+            .unwrap_or(false);
+        if first {
+            state.log(
+                "WARN",
+                format!(
+                    "Relances automatiques épuisées pour « {name} » ({MAX_AUTO_RETRIES} tentatives) : utilisez « Réessayer »"
+                ),
+            );
+        }
+    }
     let due: Vec<(String, String)> = state
         .torrents
         .read(|ts| {
             ts.filter(|t| {
-                t.availability == Availability::Unavailable
-                    && !t.paused
-                    && t.state == TorrentState::Error
-                    && t.next_retry_at.map(|ts| ts <= now_ts).unwrap_or(false)
+                eligible(t)
+                    && t.auto_retries < MAX_AUTO_RETRIES
+                    && t.next_retry_at.is_none_or(|ts| ts <= now_ts)
             })
             .map(|t| (t.hash.clone(), t.name.clone()))
             .collect()
         })
         .await;
     for (hash, name) in due {
-        match retry_torrent(state, &hash).await {
+        match auto_retry_torrent(state, &hash).await {
             Ok(()) => state.log("INFO", format!("Nouvelle tentative automatique : {name}")),
             Err(e) => {
                 if let Some(h) = state.torrents.handle(&hash).await {
                     let retry_at = now() + cfg.auto_retry_interval_secs as i64;
                     state
                         .torrents
-                        .update_deferred(&h, |t| t.next_retry_at = Some(retry_at))
+                        .update_deferred(&h, |t| {
+                            if t.state == TorrentState::Error {
+                                t.next_retry_at = Some(retry_at);
+                            }
+                        })
                         .await;
                 }
                 state.log(
@@ -659,9 +814,15 @@ mod tests {
 
         mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
         mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
+        mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
         let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
+        // Trois absences immédiates ne suffisent pas : il faut aussi 60 s.
         assert_eq!(cur.state, TorrentState::Fetching);
-        assert_eq!(cur.missing_ticks, 2);
+        assert_eq!(cur.missing_ticks, 3);
+        app.state
+            .torrents
+            .edit(&"4".repeat(40), |t| t.missing_since = Some(now() - 61))
+            .await;
 
         mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
         let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
@@ -678,7 +839,7 @@ mod tests {
                 .await
                 .unwrap()
                 .missing_ticks,
-            3
+            4
         );
     }
 
@@ -1091,10 +1252,15 @@ mod tests {
         insert(&app, t).await;
         poll_ad(&app.state).await;
         poll_ad(&app.state).await;
+        poll_ad(&app.state).await;
         assert_eq!(
             app.state.torrents.get(&"d".repeat(40)).await.unwrap().state,
             TorrentState::Fetching
         );
+        app.state
+            .torrents
+            .edit(&"d".repeat(40), |t| t.missing_since = Some(now() - 61))
+            .await;
         poll_ad(&app.state).await;
         let cur = app.state.torrents.get(&"d".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
@@ -1177,5 +1343,313 @@ mod tests {
         let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
         assert_eq!(cur.retry_count, 1);
         assert!(cur.next_retry_at.unwrap() > now() + 30);
+    }
+
+    async fn enable_auto_retry(app: &TestApp) {
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                auto_retry_unavailable: Some(true),
+                auto_retry_interval_secs: Some(120),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    fn unavailable(hash: &str, name: &str, id: u64) -> Torrent {
+        let mut t = torrent(hash, name);
+        t.uid = format!("uid-{name}");
+        t.alldebrid_id = Some(id);
+        t.state = TorrentState::Error;
+        t.availability = Availability::Unavailable;
+        t
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_retry_is_armed_without_deadline_and_after_resume() {
+        // Audit H3 : sans `next_retry_at` (introuvable, échec en pause, échec
+        // antérieur à l'option), l'auto-retry ne se déclenchait jamais.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.insert_magnet(810, &"1".repeat(40), "no-deadline", 15, vec![]);
+            s.insert_magnet(811, &"2".repeat(40), "paused-dead", 15, vec![]);
+        });
+        insert(&app, unavailable(&"1".repeat(40), "no-deadline", 810)).await;
+        let mut paused = unavailable(&"2".repeat(40), "paused-dead", 811);
+        paused.paused = true;
+        insert(&app, paused).await;
+
+        enable_auto_retry(&app).await;
+        auto_retry(&app.state).await;
+        let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Fetching);
+        assert_eq!(cur.auto_retries, 1);
+        assert!(!cur.retrying);
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![810]);
+
+        // En pause : pas de relance ; à la reprise, la relance est due.
+        crate::ops::resume_torrents(&app.state, &["2".repeat(40)]).await;
+        auto_retry(&app.state).await;
+        assert_eq!(
+            app.state.torrents.get(&"2".repeat(40)).await.unwrap().state,
+            TorrentState::Fetching
+        );
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![810, 811]);
+
+        // Torrent introuvable avec l'option active : l'échéance est posée.
+        let mut gone = torrent(&"3".repeat(40), "gone");
+        gone.uid = "uid-gone".into();
+        gone.alldebrid_id = Some(812);
+        gone.state = TorrentState::Fetching;
+        gone.missing_ticks = 5;
+        gone.missing_since = Some(now() - 100);
+        insert(&app, gone).await;
+        mark_missing_tick(&app.state, &TorrentHandle::new("3".repeat(40), "uid-gone")).await;
+        let cur = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
+        assert_eq!(cur.availability, Availability::Unavailable);
+        assert!(cur.next_retry_at.unwrap() > now() + 100);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_retry_stops_after_the_cap() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        enable_auto_retry(&app).await;
+        mock.with_inner(|s| {
+            s.insert_magnet(820, &"4".repeat(40), "capped", 15, vec![]);
+        });
+        let mut t = unavailable(&"4".repeat(40), "capped", 820);
+        t.auto_retries = MAX_AUTO_RETRIES;
+        t.next_retry_at = Some(now() - 1);
+        insert(&app, t).await;
+        auto_retry(&app.state).await;
+        auto_retry(&app.state).await;
+        let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Error);
+        assert!(cur.auto_retry_exhausted);
+        assert!(cur.next_retry_at.is_none());
+        assert!(mock.with_inner(|s| s.restarted_ids.is_empty()));
+        let warns = app
+            .state
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.message.contains("épuisées"))
+            .count();
+        assert_eq!(warns, 1);
+
+        // Une relance manuelle remet le compteur à zéro.
+        crate::ops::retry_torrent(&app.state, &"4".repeat(40))
+            .await
+            .unwrap();
+        let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
+        assert_eq!(cur.auto_retries, 0);
+        assert!(!cur.auto_retry_exhausted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_retry_skips_torrents_reported_to_arr() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        enable_auto_retry(&app).await;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                report_failures_to_arr: Some(true),
+                report_failure_after: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        mock.with_inner(|s| {
+            s.insert_magnet(830, &"6".repeat(40), "below", 15, vec![]);
+            s.insert_magnet(831, &"7".repeat(40), "reported", 15, vec![]);
+        });
+        let mut below = unavailable(&"6".repeat(40), "below", 830);
+        below.auto_retries = 1;
+        insert(&app, below).await;
+        let mut reported = unavailable(&"7".repeat(40), "reported", 831);
+        reported.auto_retries = 2;
+        insert(&app, reported).await;
+
+        auto_retry(&app.state).await;
+        // Sous le seuil : relancé ; au seuil : signalé aux *arr, plus relancé.
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![830]);
+        let cur = app.state.torrents.get(&"7".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Error);
+        assert!(!cur.auto_retry_exhausted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_magnet_listing_escalates_to_reupload() {
+        // Audit H2 : après MAGNET_INVALID_ID au listage, « Réessayer » relistait
+        // le même magnet expiré en boucle.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "5".repeat(40);
+        let mut t = torrent(&hash, "expired-list");
+        t.uid = "uid-5".into();
+        t.magnet = Some(format!("magnet:?xt=urn:btih:{hash}&dn=expired-list"));
+        t.alldebrid_id = Some(999_123);
+        t.ad_ready = true;
+        t.state = TorrentState::Fetching;
+        insert(&app, t).await;
+
+        fetch_pending_files(&app.state).await;
+        let cur = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Error);
+        assert!(!cur.ad_ready);
+
+        crate::ops::retry_torrent(&app.state, &hash).await.unwrap();
+        let cur = app.state.torrents.get(&hash).await.unwrap();
+        assert_ne!(cur.alldebrid_id, Some(999_123));
+        assert_eq!(mock.with_inner(|s| s.upload_count), 1);
+        assert!(cur.ad_ready);
+        assert!(!cur.files_fetched);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schedule_without_token_starts_only_direct_jobs() {
+        // Audit M3 : sans jeton, un seul job direct débloquait tous les jobs.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        crate::test_support::clear_ad_token(&app.state).await;
+        let save = app.dir.child("downloads").to_string_lossy().to_string();
+        let job = |hash: &str, name: &str, link: String, via: &str, added_on: i64| {
+            let mut t = torrent(hash, name);
+            t.state = TorrentState::Queued;
+            t.ad_ready = true;
+            t.files_fetched = true;
+            t.added_on = added_on;
+            t.save_path = save.clone();
+            t.base_dir = save.clone();
+            t.files = vec![TorrentFile {
+                name: format!("{name}.bin"),
+                rel_path: format!("{name}.bin"),
+                size: 10,
+                link,
+                link_via: via.to_string(),
+                selected: true,
+                ..Default::default()
+            }];
+            t
+        };
+        insert(
+            &app,
+            job(
+                &"6".repeat(40),
+                "via-ad",
+                "https://alldebrid.com/f/x".into(),
+                "alldebrid",
+                1,
+            ),
+        )
+        .await;
+        insert(
+            &app,
+            job(
+                &"7".repeat(40),
+                "direct",
+                format!("{}/dl/direct.bin?size=10&byte=65", mock.base),
+                "direct",
+                2,
+            ),
+        )
+        .await;
+        schedule(&app.state).await;
+        assert_eq!(
+            app.state.torrents.get(&"6".repeat(40)).await.unwrap().state,
+            TorrentState::Queued
+        );
+        assert!(!app.state.downloads.is_running(&"6".repeat(40)));
+        assert_ne!(
+            app.state.torrents.get(&"7".repeat(40)).await.unwrap().state,
+            TorrentState::Queued
+        );
+        assert_eq!(mock.with_inner(|s| s.unlock_calls), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_errors_flag_waiting_torrents_until_recovery() {
+        // Audit M8 : jeton révoqué → erreur loguée une fois, aucun signal sur les torrents.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.status_error = Some(("AUTH_BAD_APIKEY".into(), "bad key".into()));
+        });
+        let mut t = torrent(&"8".repeat(40), "waiting");
+        t.uid = "uid-8".into();
+        t.alldebrid_id = Some(830);
+        t.state = TorrentState::Fetching;
+        insert(&app, t).await;
+        let mut done = torrent(&"9".repeat(40), "done");
+        done.state = TorrentState::Completed;
+        insert(&app, done).await;
+
+        poll_ad(&app.state).await;
+        let cur = app.state.torrents.get(&"8".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Fetching);
+        assert!(
+            cur.ad_warning
+                .as_deref()
+                .unwrap()
+                .contains("AUTH_BAD_APIKEY")
+        );
+        assert!(cur.stage_label().contains("Clé API AllDebrid refusée"));
+        assert!(
+            app.state
+                .torrents
+                .get(&"9".repeat(40))
+                .await
+                .unwrap()
+                .ad_warning
+                .is_none()
+        );
+
+        mock.with_inner(|s| {
+            s.status_error = None;
+            s.insert_magnet(830, &"8".repeat(40), "waiting", 4, vec![]);
+        });
+        poll_ad(&app.state).await;
+        let cur = app.state.torrents.get(&"8".repeat(40)).await.unwrap();
+        assert!(cur.ad_warning.is_none());
+        assert!(cur.ad_ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_status_code_is_unknown_then_error() {
+        // Audit (bas) : `statusCode` absent valait 0 (« en préparation » à vie).
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let mut t = torrent(&"a".repeat(40), "no-code");
+        t.uid = "uid-a".into();
+        t.alldebrid_id = Some(840);
+        t.state = TorrentState::Fetching;
+        t.ad_status_code = 1;
+        insert(&app, t).await;
+        let h = TorrentHandle::new("a".repeat(40), "uid-a");
+        let mut st = status(840, 0);
+        st.status_code = None;
+        st.status = None;
+
+        apply_status(&app.state, &h, &st).await;
+        let cur = app.state.torrents.get(&"a".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Fetching);
+        assert_eq!(cur.ad_status, "Statut AllDebrid inconnu");
+        assert_eq!(cur.ad_status_code, 1);
+
+        app.state
+            .torrents
+            .edit(&"a".repeat(40), |t| {
+                t.status_unknown_since = Some(now() - crate::model::UNKNOWN_STATUS_TIMEOUT_SECS)
+            })
+            .await;
+        apply_status(&app.state, &h, &st).await;
+        let cur = app.state.torrents.get(&"a".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Error);
+        assert_eq!(cur.availability, Availability::Error);
     }
 }

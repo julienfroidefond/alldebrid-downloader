@@ -142,7 +142,28 @@ struct UploadItem {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct MagnetStatusList {
+    #[serde(deserialize_with = "one_or_many")]
     magnets: Vec<AdMagnetStatus>,
+}
+
+/// `magnets` est un tableau pour la liste complète, mais un objet unique quand
+/// `/v4.1/magnet/status` est appelé avec un `id` : les deux formes sont acceptées.
+fn one_or_many<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany<T> {
+        Many(Vec<T>),
+        One(T),
+    }
+    Ok(match Option::<OneOrMany<T>>::deserialize(deserializer)? {
+        Some(OneOrMany::Many(v)) => v,
+        Some(OneOrMany::One(item)) => vec![item],
+        None => Vec::new(),
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -602,6 +623,14 @@ mod tests {
         assert_eq!(second.status_code, Some(4));
         assert_eq!(second.status.as_deref(), Some("Ready"));
         assert!(client.magnet_status(999_999).await.unwrap().is_none());
+
+        // Réponse documentée pour un `id` : `magnets` est un objet unique.
+        mock.with_inner(|s| s.status_single_as_object = true);
+        let single = client.magnet_status(ready.id).await.unwrap().unwrap();
+        assert_eq!(single.id, ready.id);
+        assert_eq!(single.status_code, Some(4));
+        assert!(client.magnet_status(999_999).await.unwrap().is_none());
+        mock.with_inner(|s| s.status_single_as_object = false);
 
         mock.with_inner(|s| s.status_error = Some(("RATE_LIMITED".into(), "slow down".into())));
         let err = client.magnet_status_all().await.unwrap_err();

@@ -64,7 +64,8 @@ AD_ADMIN_PASSWORD=un-secret-long-et-aleatoire
 - `AD_ADMIN_USERNAME` et `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`, prioritaire) sont obligatoires à chaque démarrage.
 - Si l'un de ces paramètres manque, l'application s'arrête avec une erreur qui indique les variables à définir. La configuration persistée ne sert jamais de compte de secours.
 - Le mot de passe est haché en Argon2id et stocké dans `data/data.sqlite` (jamais en clair).
-- Ces variables sont la source de vérité : modifiez `.env` puis redémarrez pour changer les identifiants.
+- Ces variables sont la source de vérité : modifiez `.env` puis redémarrez pour changer les identifiants. Si elles diffèrent des identifiants enregistrés, **toutes les sessions ouvertes sont révoquées** au démarrage.
+- Les identifiants fournis par l'environnement sont **verrouillés** : ils ne sont modifiables ni dans **Réglages** (champs grisés, refus HTTP 409), ni via `setPreferences` de l'API qBittorrent (champ `web_ui_username` ignoré et journalisé).
 
 Par défaut :
 
@@ -86,8 +87,10 @@ Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllD
 | `AD_ADMIN_PASSWORD` | *(obligatoire si aucun fichier)* | Mot de passe administrateur. L'application refuse de démarrer si lui et `AD_ADMIN_PASSWORD_FILE` sont absents. |
 | `AD_ADMIN_PASSWORD_FILE` | *(aucun)* | Chemin d'un fichier contenant le mot de passe (Docker secret). Prioritaire sur `AD_ADMIN_PASSWORD`. |
 | `AD_API_BASE` | `https://api.alldebrid.com` | URL de base de l'API AllDebrid (utile pour un proxy ou des tests). |
-| `AD_LISTEN_ADDR` | valeur de `listen_addr` | Surcharge l'adresse d'écoute (non persistée). Défaut du fichier : `127.0.0.1`. L'image Docker positionne `0.0.0.0`. |
-| `AD_LISTEN_PORT` | valeur de `listen_port` | Surcharge le port d'écoute (non persistée). Défaut : `3000`. |
+| `AD_LISTEN_ADDR` | valeur de `listen_addr` | Surcharge l'adresse d'écoute (adresse IP ; jamais écrite dans la configuration persistée, même après une sauvegarde des réglages). Défaut du fichier : `127.0.0.1`. L'image Docker positionne `0.0.0.0`. Une valeur invalide est ignorée avec un avertissement. |
+| `AD_LISTEN_PORT` | valeur de `listen_port` | Surcharge le port d'écoute (jamais persistée). Défaut : `3000`. |
+| `AD_TRUSTED_PROXIES` | *(aucun)* | Adresses IP ou réseaux CIDR des reverse proxys de confiance, séparés par des virgules (ex. `172.18.0.0/16,10.0.0.5`). Si la connexion vient de l'un d'eux, l'IP du client est lue dans `X-Forwarded-For` (premier saut non fiable en partant de la droite) pour la limitation des tentatives et les journaux ; sinon l'IP de la connexion est utilisée et `X-Forwarded-For` est ignoré. |
+| `AD_COOKIE_SECURE` | `auto` | Attribut `Secure` du cookie de session : `auto` (si `X-Forwarded-Proto: https`), `always` ou `never`. |
 
 ---
 
@@ -218,6 +221,14 @@ supprime le volume nommé et donc la base.
 
 `.env` n'est jamais copié dans l'image (`.dockerignore`) ni commité (`.gitignore`). Ne mettez jamais le mot de passe dans un `ARG`/`ENV` du `Dockerfile`.
 
+L'image s'exécute avec un **utilisateur non-root** (UID/GID `1000`). Les dossiers montés sur `/data` et `/downloads` doivent lui être accessibles en écriture ; pour une installation existante (fichiers créés par root), exécutez une fois sur l'hôte :
+
+```bash
+sudo chown -R 1000:1000 ./data /chemin/vers/downloads
+```
+
+`docker stop` déclenche un arrêt propre (SIGTERM intercepté, état des torrents écrit sur disque).
+
 Pensez à configurer le dossier de téléchargement par défaut sur `/downloads` (ou les catégories vers `/downloads/tv`, `/downloads/movies`) pour que Sonarr/Radarr voient les mêmes chemins que le conteneur. L'image définit `AD_LISTEN_ADDR=0.0.0.0` pour que le port publié soit accessible (le fichier de config par défaut, hors Docker, écoute sur `127.0.0.1`).
 
 ---
@@ -228,7 +239,7 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 
 | Champ | Description |
 |---|---|
-| `listen_addr`, `listen_port` | Adresse/port d'écoute (redémarrage requis après modification). Défaut : `127.0.0.1:3000`. |
+| `listen_addr`, `listen_port` | Adresse IP/port d'écoute (redémarrage requis après modification). Défaut : `127.0.0.1:3000`. Une adresse qui n'est pas une IP est refusée ; une valeur persistée invalide est remplacée au démarrage par `127.0.0.1` avec un avertissement. |
 | `web_username`, `web_password_hash` | Identifiants de l'interface et de l'API qBittorrent. Le mot de passe est stocké sous forme de hash Argon2id (jamais en clair). |
 | `alldebrid_token` | Jeton API AllDebrid (en clair dans le fichier, protégé par permissions `600`). |
 | `default_save_path` | Dossier de destination par défaut. |
@@ -247,12 +258,12 @@ Tous les réglages sont modifiables depuis l'interface. Le fichier est écrit av
 
 - **Identifiants obligatoires** : aucun compte par défaut et aucun mot de passe généré. `AD_ADMIN_USERNAME` et `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`) doivent être fournis au démarrage ; sinon l'application s'arrête explicitement.
 - **Écoute locale par défaut** : le serveur écoute sur `127.0.0.1:3000` et n'est donc pas exposé au réseau sans action explicite (`listen_addr` dans les réglages ou `AD_LISTEN_ADDR=0.0.0.0`). L'image Docker utilise `0.0.0.0` pour que le port publié fonctionne ; ne publiez ce port que sur un réseau de confiance ou derrière un reverse proxy.
-- **Mots de passe** : hachage **Argon2id**, comparaison à temps constant, migration automatique et effacement des anciens mots de passe en clair au chargement. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` est appliqué à chaque démarrage et n'est jamais écrit en clair dans SQLite ; protégez `.env` (`chmod 600`) et ne le commitez pas.
-- **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax`, `Secure` automatiquement lorsque `X-Forwarded-Proto: https` est fourni par un reverse proxy. L'API qBittorrent accepte aussi HTTP Basic.
-- **Anti-bruteforce** : après 5 échecs de connexion, verrouillage progressif (60 s, puis 120 s, 240 s, 480 s, plafonné à 15 min) par couple IP + identifiant.
+- **Mots de passe** : hachage **Argon2id** (vérifications exécutées hors des workers async, 3 au plus en parallèle), comparaison à temps constant, migration automatique et effacement des anciens mots de passe en clair au chargement. Un nouveau mot de passe défini dans l'interface doit faire au moins 8 caractères et exige le mot de passe actuel. Changer l'identifiant ou le mot de passe révoque toutes les autres sessions. Le secret `.env` est appliqué à chaque démarrage et n'est jamais écrit en clair dans SQLite ; protégez `.env` (`chmod 600`) et ne le commitez pas.
+- **Sessions** : cookie `SID` aléatoire (256 bits), `HttpOnly`, `SameSite=Lax` (y compris à la déconnexion), `Secure` selon `AD_COOKIE_SECURE`. Seule l'empreinte SHA-256 du jeton est stockée en base. Une session expire après 30 jours (absolu) ou 7 jours sans activité ; les sessions expirées sont purgées toutes les heures. HSTS (`Strict-Transport-Security`) est envoyé lorsque la requête arrive en HTTPS (`X-Forwarded-Proto: https`). L'API accepte aussi HTTP Basic, soumis à la même limitation que la connexion.
+- **Anti-bruteforce** : par couple IP + identifiant (IP réelle derrière un proxy listé dans `AD_TRUSTED_PROXIES`), sur `/api/v2/auth/login` comme sur l'authentification HTTP Basic (y compris `/api/ui/me`). Après 5 échecs en 10 min, verrouillage de 60 s ; ensuite chaque nouvel échec reverrouille pour une durée doublée (120 s, 240 s… plafonné à 1 h). Seuls une connexion réussie ou 24 h sans échec réinitialisent le compteur. Les échecs sont journalisés de façon échantillonnée (1 par minute et par clé, 20 par minute au total).
 - **CSRF** : les requêtes mutantes (`POST`/`PUT`/`PATCH`/`DELETE`) avec un en-tête `Origin`, `Referer` ou `Sec-Fetch-Site` non même-origine sont refusées (les clients sans navigateur comme Sonarr/Radarr ne sont pas impactés).
 - **En-têtes HTTP** : `Content-Security-Policy` strict, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, et `Cache-Control: no-store` sur l'API.
-- **SSRF** : le téléchargement de `.torrent` par URL n'accepte que `http(s)`, refuse les identifiants dans l'URL, les adresses privées/loopback/lien-local/CGNAT/multicast/IPv6 locales (résolution DNS épinglée pour éviter le rebinding), limite les redirections à 3 et la taille à 16 Mio.
+- **SSRF** : le téléchargement de `.torrent` par URL n'accepte que `http(s)`, refuse les identifiants dans l'URL, les adresses privées/loopback/lien-local/CGNAT/multicast/IPv6 locales, site-local (`fec0::/10`) et de transition (6to4 `2002::/16`, Teredo `2001::/32`) (résolution DNS épinglée pour éviter le rebinding, variables `HTTP(S)_PROXY` ignorées), limite les redirections à 3 et la taille à 16 Mio.
 - **Chemins de fichiers** : noms de fichiers et dossiers assainis, rejet de toute traversée (`..`, chemins absolus) à l'écriture comme à la suppression ; les suppressions sont confinées au dossier de destination du torrent.
 - **Corps des requêtes** : limite par défaut (2 Mio) et 16 Mio pour l'ajout de `.torrent`.
 - **Fichiers sensibles** : `data/data.sqlite` en permission `600`, dossier de données en `700` sur Unix. Le jeton AllDebrid reste en clair dans SQLite (comme dans la plupart des clients auto-hébergés) : protégez le dossier de données.

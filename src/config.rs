@@ -8,6 +8,8 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
+use crate::model::{ArrFailurePolicy, MAX_AUTO_RETRIES};
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct CategoryConfig {
@@ -37,6 +39,14 @@ pub struct Config {
     pub add_paused_default: bool,
     pub auto_retry_unavailable: bool,
     pub auto_retry_interval_secs: u64,
+    /// Signale aux *arr les torrents en échec définitif chez AllDebrid en les
+    /// retirant de l'API qBittorrent (voir [`Torrent::definitive_failure`]).
+    ///
+    /// [`Torrent::definitive_failure`]: crate::model::Torrent::definitive_failure
+    pub report_failures_to_arr: bool,
+    /// Relances automatiques infructueuses avant signalement (sans effet si la
+    /// relance automatique est désactivée : le signalement est alors immédiat).
+    pub report_failure_after: u32,
 }
 
 /// Bornes des réglages numériques : source unique pour l'UI web et l'API qBittorrent.
@@ -44,7 +54,22 @@ pub const MAX_CONCURRENT_DOWNLOADS: RangeInclusive<usize> = 1..=20;
 pub const DOWNLOAD_PARALLELISM: RangeInclusive<usize> = 1..=8;
 pub const AD_POLL_INTERVAL_SECS: RangeInclusive<u64> = 1..=60;
 pub const AUTO_RETRY_INTERVAL_SECS: RangeInclusive<u64> = 60..=7 * 24 * 3600;
+/// Au-delà de `MAX_AUTO_RETRIES`, plus aucune relance n'a lieu : le plafond
+/// des relances suffit alors à rendre l'échec définitif.
+pub const REPORT_FAILURE_AFTER: RangeInclusive<u32> = 1..=MAX_AUTO_RETRIES;
+pub const DEFAULT_REPORT_FAILURE_AFTER: u32 = 3;
 pub const DEFAULT_LISTEN_PORT: u16 = 3000;
+/// Adresse d'écoute par défaut (locale : rien n'est exposé sans action explicite).
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1";
+/// Longueur minimale d'un nouveau mot de passe web (cohérent avec l'avertissement
+/// émis au démarrage pour `AD_ADMIN_PASSWORD`).
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Vrai si l'adresse d'écoute est une adresse IP littérale (v4 ou v6) :
+/// toute autre valeur empêcherait le serveur de redémarrer.
+pub fn is_valid_listen_addr(addr: &str) -> bool {
+    addr.trim().parse::<std::net::IpAddr>().is_ok()
+}
 
 /// Modification du jeton AllDebrid demandée par un appelant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +99,8 @@ pub struct ConfigPatch {
     pub add_paused_default: Option<bool>,
     pub auto_retry_unavailable: Option<bool>,
     pub auto_retry_interval_secs: Option<u64>,
+    pub report_failures_to_arr: Option<bool>,
+    pub report_failure_after: Option<u32>,
     pub listen_addr: Option<String>,
     pub listen_port: Option<u16>,
 }
@@ -93,6 +120,9 @@ pub struct ConfigChanges {
     pub changed: bool,
     /// Identifiant ou mot de passe web modifié.
     pub credentials_changed: bool,
+    /// Un changement d'identifiants a été ignoré car ils sont gérés par
+    /// l'environnement (`AD_ADMIN_*`).
+    pub credentials_locked_ignored: bool,
     pub token: Option<TokenChange>,
 }
 
@@ -101,6 +131,25 @@ pub enum ConfigError {
     PasswordHash(String),
     Persist(String),
     MissingCategory,
+    /// Nouveau mot de passe plus court que `MIN_PASSWORD_LEN`.
+    PasswordTooShort,
+    /// Adresse d'écoute qui n'est pas une adresse IP.
+    InvalidListenAddr(String),
+    /// Identifiants gérés par l'environnement : non modifiables à chaud.
+    CredentialsLocked,
+}
+
+impl ConfigError {
+    /// Erreur due à une valeur invalide fournie par l'appelant (et non à une
+    /// défaillance interne) : à renvoyer au client avec un statut 4xx.
+    pub fn is_validation(&self) -> bool {
+        matches!(
+            self,
+            ConfigError::PasswordTooShort
+                | ConfigError::InvalidListenAddr(_)
+                | ConfigError::CredentialsLocked
+        )
+    }
 }
 
 impl std::fmt::Display for ConfigError {
@@ -109,6 +158,18 @@ impl std::fmt::Display for ConfigError {
             ConfigError::PasswordHash(e) => write!(f, "Hachage du mot de passe impossible : {e}"),
             ConfigError::Persist(e) => write!(f, "Sauvegarde de la configuration impossible: {e}"),
             ConfigError::MissingCategory => write!(f, "Missing category"),
+            ConfigError::PasswordTooShort => write!(
+                f,
+                "Le mot de passe doit contenir au moins {MIN_PASSWORD_LEN} caractères"
+            ),
+            ConfigError::InvalidListenAddr(a) => write!(
+                f,
+                "Adresse d'écoute invalide « {a} » : indiquez une adresse IP (ex. 127.0.0.1 ou 0.0.0.0)"
+            ),
+            ConfigError::CredentialsLocked => write!(
+                f,
+                "Identifiants gérés par l'environnement (AD_ADMIN_USERNAME / AD_ADMIN_PASSWORD) : modifiez-les dans la configuration du serveur puis redémarrez"
+            ),
         }
     }
 }
@@ -154,7 +215,10 @@ pub struct AdminBootstrap {
 /// Initialise les identifiants administrateur au démarrage.
 ///
 /// `AD_ADMIN_USERNAME` et `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`)
-/// sont obligatoires à chaque démarrage et constituent la source de vérité.
+/// sont obligatoires à chaque démarrage et constituent la source de vérité :
+/// ils écrasent à chaque démarrage les identifiants persistés (`changed` indique
+/// qu'ils différaient, l'appelant révoque alors toutes les sessions) et
+/// verrouillent leur modification via l'UI et l'API qBittorrent (`used_env`).
 /// La configuration persistée ne peut jamais servir de compte de secours.
 pub fn bootstrap_admin_credentials(
     config: &mut Config,
@@ -233,6 +297,8 @@ impl Default for Config {
             add_paused_default: false,
             auto_retry_unavailable: false,
             auto_retry_interval_secs: 3600,
+            report_failures_to_arr: false,
+            report_failure_after: DEFAULT_REPORT_FAILURE_AFTER,
         }
     }
 }
@@ -290,7 +356,82 @@ pub fn absolutize(p: &str) -> String {
     clean_path(&abs).to_string_lossy().to_string()
 }
 
+/// Variable d'environnement listant des racines d'écriture supplémentaires.
+pub const ALLOWED_ROOTS_ENV: &str = "AD_ALLOWED_ROOTS";
+
+/// Analyse `AD_ALLOWED_ROOTS` : chemins absolus séparés par `:` ou `,`. Les
+/// entrées vides ou relatives sont ignorées (une racine relative dépendrait du
+/// répertoire courant, ce qui la rendrait ambiguë).
+pub fn parse_allowed_roots(raw: &str) -> Vec<PathBuf> {
+    raw.split([':', ','])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| clean_path(&p))
+        .collect()
+}
+
+/// Racines supplémentaires lues dans l'environnement (relu à chaque appel :
+/// les ajouts sont rares et la lecture est peu coûteuse).
+fn env_allowed_roots() -> Vec<PathBuf> {
+    std::env::var(ALLOWED_ROOTS_ENV)
+        .map(|raw| parse_allowed_roots(&raw))
+        .unwrap_or_default()
+}
+
+/// Canonicalise la plus longue partie existante de `path` puis y rajoute le
+/// reste (encore inexistant) : un lien symbolique présent dans la partie
+/// existante est ainsi résolu, même si le dossier final n'existe pas encore.
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(clean_path(&out));
+        }
+        let name = existing.file_name()?.to_os_string();
+        rest.push(name);
+        if !existing.pop() {
+            return None;
+        }
+    }
+}
+
+/// `path` est-il situé dans (ou égal à) l'une des `roots` ?
+///
+/// Le contrôle est d'abord lexical (après suppression de `.`/`..`), puis
+/// refait sur les chemins canonicalisés pour qu'un lien symbolique placé dans
+/// une racine ne permette pas d'écrire ailleurs.
+pub fn path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let lexical = clean_path(path);
+    let Some(canonical) = canonicalize_existing_prefix(&lexical) else {
+        return false;
+    };
+    roots.iter().filter(|r| r.is_absolute()).any(|root| {
+        let root_lexical = clean_path(root);
+        let root_canonical =
+            canonicalize_existing_prefix(&root_lexical).unwrap_or(root_lexical.clone());
+        lexical.starts_with(&root_lexical) && canonical.starts_with(&root_canonical)
+    })
+}
+
 impl Config {
+    /// Politique de signalement des échecs aux *arr, `None` si l'option est inactive.
+    pub fn arr_failure_policy(&self) -> Option<ArrFailurePolicy> {
+        self.report_failures_to_arr.then_some(ArrFailurePolicy {
+            auto_retry: self.auto_retry_unavailable,
+            after: self.report_failure_after,
+        })
+    }
+
     pub fn load(path: &Path) -> Self {
         let mut cfg: Config = match fs::read_to_string(path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
@@ -339,6 +480,9 @@ impl Config {
             *AUTO_RETRY_INTERVAL_SECS.start(),
             *AUTO_RETRY_INTERVAL_SECS.end(),
         );
+        self.report_failure_after = self
+            .report_failure_after
+            .clamp(*REPORT_FAILURE_AFTER.start(), *REPORT_FAILURE_AFTER.end());
         if self.listen_port == 0 {
             self.listen_port = DEFAULT_LISTEN_PORT;
         }
@@ -350,9 +494,25 @@ impl Config {
     /// Les valeurs vides (jeton, utilisateur, mot de passe, chemin, adresse,
     /// port nul) sont ignorées, comme le faisaient les deux API HTTP.
     pub fn apply_patch(&mut self, patch: ConfigPatch) -> Result<ConfigChanges, ConfigError> {
-        // Hachage d'abord : c'est la seule étape faillible.
+        // Validation et hachage d'abord : ce sont les seules étapes faillibles.
+        let listen_addr = match patch.listen_addr.as_deref().map(str::trim) {
+            Some(a) if !a.is_empty() => {
+                if !is_valid_listen_addr(a) {
+                    return Err(ConfigError::InvalidListenAddr(
+                        a.chars().take(100).collect(),
+                    ));
+                }
+                Some(a.to_string())
+            }
+            _ => None,
+        };
         let password_hash = match patch.web_password.as_deref() {
-            Some(p) if !p.is_empty() => Some(hash_password(p).map_err(ConfigError::PasswordHash)?),
+            Some(p) if !p.is_empty() => {
+                if p.chars().count() < MIN_PASSWORD_LEN {
+                    return Err(ConfigError::PasswordTooShort);
+                }
+                Some(hash_password(p).map_err(ConfigError::PasswordHash)?)
+            }
             _ => None,
         };
         let before = self.clone();
@@ -419,11 +579,14 @@ impl Config {
         if let Some(i) = patch.auto_retry_interval_secs {
             self.auto_retry_interval_secs = i;
         }
-        if let Some(a) = patch.listen_addr {
-            let a = a.trim();
-            if !a.is_empty() {
-                self.listen_addr = a.to_string();
-            }
+        if let Some(b) = patch.report_failures_to_arr {
+            self.report_failures_to_arr = b;
+        }
+        if let Some(n) = patch.report_failure_after {
+            self.report_failure_after = n;
+        }
+        if let Some(a) = listen_addr {
+            self.listen_addr = a;
         }
         if let Some(p) = patch.listen_port
             && p > 0
@@ -456,15 +619,9 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(&tmp, data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(tmp, path)
+        // Fichier temporaire 0600 synchronisé (fsync) puis renommé.
+        crate::storage::write_atomic(path, &data)
     }
 
     /// Chemin d'enregistrement effectif pour un torrent.
@@ -492,6 +649,48 @@ impl Config {
         absolutize(&self.default_save_path)
     }
 
+    /// Dossier réellement utilisé pour une catégorie (sans chemin explicite) :
+    /// son chemin configuré, ou `default_save_path/<catégorie>` s'il est vide.
+    /// Même règle que [`Config::resolve_save_path`].
+    pub fn category_save_path(&self, name: &str) -> String {
+        self.resolve_save_path(name, "")
+    }
+
+    /// Racines où l'application a le droit d'écrire : dossier par défaut,
+    /// dossiers des catégories configurées et `extra` (`AD_ALLOWED_ROOTS`).
+    pub fn allowed_roots_with(&self, extra: &[PathBuf]) -> Vec<PathBuf> {
+        let mut roots = vec![PathBuf::from(absolutize(&self.default_save_path))];
+        roots.extend(
+            self.categories
+                .values()
+                .filter(|c| !c.save_path.trim().is_empty())
+                .map(|c| PathBuf::from(absolutize(&c.save_path))),
+        );
+        roots.extend(extra.iter().cloned());
+        roots
+    }
+
+    /// `allowed_roots_with` complété par la variable `AD_ALLOWED_ROOTS`.
+    pub fn allowed_roots(&self) -> Vec<PathBuf> {
+        self.allowed_roots_with(&env_allowed_roots())
+    }
+
+    /// Le dossier `path` est-il une destination d'écriture autorisée ?
+    pub fn is_save_path_allowed(&self, path: &str) -> bool {
+        path_within_roots(Path::new(path), &self.allowed_roots())
+    }
+
+    /// Comme `resolve_save_path`, mais refuse un dossier situé hors des racines
+    /// autorisées (voir `allowed_roots`).
+    pub fn checked_save_path(&self, category: &str, explicit: &str) -> Result<String, String> {
+        let resolved = self.resolve_save_path(category, explicit);
+        if self.is_save_path_allowed(&resolved) {
+            Ok(resolved)
+        } else {
+            Err(save_path_refused_message(&resolved))
+        }
+    }
+
     pub fn verify_web_password(&self, password: &str) -> bool {
         if !self.web_password_hash.is_empty() {
             verify_password_hash(&self.web_password_hash, password)
@@ -514,9 +713,65 @@ impl Config {
     }
 }
 
+/// Message d'erreur d'un dossier de destination hors des racines autorisées.
+pub fn save_path_refused_message(path: &str) -> String {
+    format!(
+        "Dossier de destination refusé : {path} est hors des dossiers autorisés (dossier par défaut, dossiers des catégories ou {ALLOWED_ROOTS_ENV})"
+    )
+}
+
+/// Longueur maximale (en octets) d'un composant de chemin assaini : la plupart
+/// des systèmes de fichiers limitent un nom à 255 octets.
+const MAX_COMPONENT_BYTES: usize = 240;
+
+/// Noms réservés par Windows (insensibles à la casse, avec ou sans extension) :
+/// un partage SMB/NTFS refuserait de créer ces fichiers.
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Tronque `s` à au plus `max` octets sans couper un caractère multi-octets.
+pub fn truncate_on_char_boundary(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+}
+
+/// Raccourcit un nom trop long en conservant son extension (si elle est courte),
+/// toujours sur une frontière de caractère.
+fn shorten_component(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.chars().all(|c| c.is_alphanumeric())
+    {
+        let mut stem = stem.to_string();
+        truncate_on_char_boundary(&mut stem, max - ext.len() - 1);
+        return format!("{stem}.{ext}");
+    }
+    let mut out = s.to_string();
+    truncate_on_char_boundary(&mut out, max);
+    out
+}
+
 /// Assainit un composant de chemin issu d'un torrent (anti-traversée de répertoire).
+///
+/// En plus des séparateurs et caractères interdits, le résultat ne se termine
+/// jamais par un point ou une espace (refusés par Windows/SMB), n'est jamais un
+/// nom réservé Windows (`CON`, `NUL`, `COM1`…) et ne dépasse pas 240 octets
+/// (coupure sur une frontière de caractère UTF-8, extension conservée).
 pub fn sanitize_component(input: &str) -> String {
-    let mut s: String = input
+    let s: String = input
         .chars()
         .map(|c| match c {
             '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
@@ -524,12 +779,24 @@ pub fn sanitize_component(input: &str) -> String {
             c => c,
         })
         .collect();
-    s = s.trim().to_string();
+    let mut s = s.trim().to_string();
     if s.is_empty() || s.chars().all(|c| c == '.') {
-        s = "_".to_string();
+        return "_".to_string();
     }
-    if s.len() > 240 {
-        s.truncate(240);
+    s = shorten_component(&s, MAX_COMPONENT_BYTES);
+    // Point ou espace final : supprimés (après troncature, qui peut en exposer).
+    let trimmed = s.trim_end_matches(['.', ' ']);
+    s = if trimmed.is_empty() {
+        "_".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let stem = s.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_RESERVED
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+    {
+        s.insert(0, '_');
     }
     s
 }
@@ -613,6 +880,48 @@ mod config_more_tests {
         assert!(!cfg.add_paused_default);
         assert!(!cfg.auto_retry_unavailable);
         assert_eq!(cfg.auto_retry_interval_secs, 3600);
+        assert!(!cfg.report_failures_to_arr);
+        assert_eq!(cfg.report_failure_after, DEFAULT_REPORT_FAILURE_AFTER);
+        assert_eq!(cfg.arr_failure_policy(), None);
+    }
+
+    #[test]
+    fn report_failures_settings_are_bounded_and_drive_the_policy() {
+        let mut cfg = Config::default();
+        cfg.report_failure_after = 0;
+        cfg.normalize();
+        assert_eq!(cfg.report_failure_after, 1);
+        cfg.report_failure_after = 999;
+        cfg.normalize();
+        assert_eq!(cfg.report_failure_after, MAX_AUTO_RETRIES);
+
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                report_failures_to_arr: Some(true),
+                report_failure_after: Some(5),
+                auto_retry_unavailable: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(changes.changed);
+        assert_eq!(
+            cfg.arr_failure_policy(),
+            Some(ArrFailurePolicy {
+                auto_retry: true,
+                after: 5
+            })
+        );
+        cfg.apply_patch(ConfigPatch {
+            report_failure_after: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.report_failure_after, 1);
+
+        // Ancienne configuration sans les champs : valeurs par défaut.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.report_failures_to_arr);
+        assert_eq!(old.report_failure_after, DEFAULT_REPORT_FAILURE_AFTER);
     }
 
     #[test]
@@ -1064,5 +1373,162 @@ mod config_more_tests {
         assert_eq!(safe_join(base, "/etc/passwd"), None);
         assert_eq!(safe_join(base, ""), None);
         assert_eq!(safe_join(base, "."), None);
+    }
+
+    #[test]
+    fn listen_addr_must_be_an_ip_address() {
+        let mut cfg = Config::default();
+        let err = cfg
+            .apply_patch(ConfigPatch {
+                listen_addr: Some("not-an-ip".into()),
+                listen_port: Some(4000),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidListenAddr(_)));
+        assert!(err.is_validation());
+        assert!(err.to_string().contains("not-an-ip"));
+        // Patch atomique : rien n'a été appliqué.
+        assert_eq!(cfg.listen_addr, DEFAULT_LISTEN_ADDR);
+        assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
+
+        for ok in ["0.0.0.0", " 192.168.1.10 ", "::", "::1"] {
+            cfg.apply_patch(ConfigPatch {
+                listen_addr: Some(ok.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(cfg.listen_addr, ok.trim());
+        }
+        assert!(!is_valid_listen_addr("localhost"));
+        assert!(!is_valid_listen_addr("0.0.0.0:3000"));
+    }
+
+    #[test]
+    fn new_password_requires_minimum_length() {
+        let mut cfg = Config::default();
+        let short: String = "x".repeat(MIN_PASSWORD_LEN - 1);
+        let err = cfg
+            .apply_patch(ConfigPatch {
+                web_password: Some(short),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err, ConfigError::PasswordTooShort);
+        assert!(err.is_validation());
+        assert!(!cfg.has_web_password());
+        let long: String = "y".repeat(MIN_PASSWORD_LEN);
+        cfg.apply_patch(ConfigPatch {
+            web_password: Some(long.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.verify_web_password(&long));
+    }
+
+    #[test]
+    fn config_file_is_written_atomically_and_private() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.child("config.json");
+        Config::default().save(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.child("config.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn sanitize_truncates_on_char_boundary_without_panicking() {
+        // 239 octets ASCII puis un caractère de 2 octets : la coupure naïve à
+        // 240 tomberait au milieu de « é ».
+        let long = format!("{}é{}", "a".repeat(239), "b".repeat(50));
+        let out = sanitize_component(&long);
+        assert!(out.len() <= 240);
+        assert!(out.starts_with(&"a".repeat(239)));
+        // Emojis (4 octets) et accents, avec extension conservée.
+        let emoji = format!("{}.mkv", "🎬é".repeat(80));
+        let out = sanitize_component(&emoji);
+        assert!(out.len() <= 240);
+        assert!(out.ends_with(".mkv"));
+        let mut s = "ééé".to_string();
+        truncate_on_char_boundary(&mut s, 3);
+        assert_eq!(s, "é");
+    }
+
+    #[test]
+    fn sanitize_handles_windows_reserved_names_and_trailing_dots() {
+        assert_eq!(sanitize_component("CON"), "_CON");
+        assert_eq!(sanitize_component("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_component("Com1.tar.gz"), "_Com1.tar.gz");
+        assert_eq!(sanitize_component("CONSOLE.mkv"), "CONSOLE.mkv");
+        assert_eq!(sanitize_component("name."), "name");
+        assert_eq!(sanitize_component("name. . "), "name");
+    }
+
+    #[test]
+    fn allowed_roots_parsing_and_lexical_confinement() {
+        assert_eq!(
+            parse_allowed_roots("/mnt/a:/mnt/b/../c, relative ,,/x/"),
+            vec![
+                PathBuf::from("/mnt/a"),
+                PathBuf::from("/mnt/c"),
+                PathBuf::from("/x")
+            ]
+        );
+        let roots = vec![PathBuf::from("/srv/media")];
+        assert!(path_within_roots(Path::new("/srv/media"), &roots));
+        assert!(path_within_roots(Path::new("/srv/media/tv/show"), &roots));
+        assert!(!path_within_roots(Path::new("/srv/media/../etc"), &roots));
+        assert!(!path_within_roots(Path::new("/srv/mediafoo"), &roots));
+        assert!(!path_within_roots(Path::new("relative"), &roots));
+    }
+
+    #[test]
+    fn checked_save_path_refuses_paths_outside_allowed_roots() {
+        let dir = TempDir::new();
+        let mut cfg = Config::default();
+        cfg.default_save_path = dir.child("dl").to_string_lossy().to_string();
+        cfg.categories.insert(
+            "tv".into(),
+            CategoryConfig {
+                save_path: dir.child("tv").to_string_lossy().to_string(),
+            },
+        );
+        // Dossier par défaut, catégories et sous-dossiers : autorisés.
+        assert!(cfg.checked_save_path("", "").is_ok());
+        assert!(cfg.checked_save_path("tv", "").is_ok());
+        assert!(cfg.checked_save_path("unknown", "").is_ok());
+        let sub = dir.child("dl/sub/dir").to_string_lossy().to_string();
+        assert_eq!(cfg.checked_save_path("", &sub).unwrap(), sub);
+        // Hors racines : refusé avec un message explicite.
+        let err = cfg.checked_save_path("", "/etc").unwrap_err();
+        assert!(err.contains("refusé"));
+        assert!(err.contains(ALLOWED_ROOTS_ENV));
+        let escape = format!("{}/../outside", dir.child("dl").display());
+        assert!(cfg.checked_save_path("", &escape).is_err());
+        // Racines supplémentaires (AD_ALLOWED_ROOTS).
+        let extra = vec![dir.child("extra")];
+        let roots = cfg.allowed_roots_with(&extra);
+        assert!(path_within_roots(&dir.child("extra/x"), &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confinement_resolves_symlinks_inside_roots() {
+        let dir = TempDir::new();
+        let root = dir.child("dl");
+        let outside = dir.child("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let roots = vec![root.clone()];
+        // Lexicalement dans la racine, mais le lien mène dehors.
+        assert!(!path_within_roots(&root.join("link"), &roots));
+        assert!(!path_within_roots(&root.join("link/new/sub"), &roots));
+        assert!(path_within_roots(&root.join("new/sub"), &roots));
     }
 }

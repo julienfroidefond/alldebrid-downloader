@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,13 +53,21 @@ impl Drop for TempDir {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MockLink {
     pub filename: String,
     pub size: u64,
     pub byte: u8,
     pub truncate: Option<u64>,
     pub fail: bool,
+    /// Octets servis par requête avant que le flux ne se fige (sans fermer).
+    pub stall_after: Option<u64>,
+    /// Délai entre deux morceaux de 10 000 octets (flux lent mais actif).
+    pub chunk_delay_ms: u64,
+    /// Corps envoyé sans Content-Length (transfert « chunked »).
+    pub no_length: bool,
+    /// Répond à une requête Range par un 206 dont le Content-Range commence à 0.
+    pub bad_range: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -97,9 +106,14 @@ pub struct MockInner {
     pub unlock_error: Option<(String, String)>,
     pub unlock_calls: u32,
     pub status_all_returns_empty: bool,
+    /// Avec un `id`, renvoie `magnets` sous forme d'objet unique (doc AllDebrid v4.1).
+    pub status_single_as_object: bool,
     pub delayed_links: HashMap<u64, String>,
     pub download_requests: Vec<(String, Option<String>)>,
     pub file_upload_bodies: Vec<Vec<u8>>,
+    /// Par nom de fichier : (code HTTP, nombre de réponses) renvoyées avant
+    /// de servir le fichier (simule un lien expiré).
+    pub expired: HashMap<String, (u16, u32)>,
 }
 
 impl MockInner {
@@ -125,9 +139,11 @@ impl MockInner {
             unlock_error: None,
             unlock_calls: 0,
             status_all_returns_empty: false,
+            status_single_as_object: false,
             delayed_links: HashMap::new(),
             download_requests: Vec::new(),
             file_upload_bodies: Vec::new(),
+            expired: HashMap::new(),
         }
     }
 
@@ -138,8 +154,7 @@ impl MockInner {
                 filename: filename.to_string(),
                 size,
                 byte,
-                truncate: None,
-                fail: false,
+                ..Default::default()
             },
         );
     }
@@ -212,6 +227,12 @@ impl MockAd {
         let mut guard = self.inner.lock().unwrap();
         f(&mut guard)
     }
+
+    /// URL de téléchargement direct (sans déverrouillage) d'un lien enregistré.
+    pub fn file_url(&self, link: &str) -> String {
+        let info = self.with_inner(|s| s.links.get(link).cloned().unwrap());
+        direct_url(&self.base, &info)
+    }
 }
 
 fn ok(data: Value) -> Response {
@@ -251,6 +272,18 @@ fn direct_url(base: &str, link: &MockLink) -> String {
     }
     if link.fail {
         url.push_str("&fail=1");
+    }
+    if let Some(n) = link.stall_after {
+        url.push_str(&format!("&stall_after={n}"));
+    }
+    if link.chunk_delay_ms > 0 {
+        url.push_str(&format!("&delay={}", link.chunk_delay_ms));
+    }
+    if link.no_length {
+        url.push_str("&nolen=1");
+    }
+    if link.bad_range {
+        url.push_str("&badrange=1");
     }
     url
 }
@@ -492,6 +525,7 @@ async fn status_handler(State(inner): State<Arc<Mutex<MockInner>>>, body: Bytes)
     if let Some((code, msg)) = guard.status_error.clone() {
         return err(&code, &msg);
     }
+    let single_request = ids.len() == 1;
     let all_ids: Vec<u64> = if ids.is_empty() {
         if guard.status_all_returns_empty {
             return ok(json!({"magnets": []}));
@@ -541,6 +575,11 @@ async fn status_handler(State(inner): State<Arc<Mutex<MockInner>>>, body: Bytes)
             "completionDate": 0
         }));
     }
+    if single_request && guard.status_single_as_object {
+        // Identifiant inconnu : `null` (le vrai service renvoie une erreur
+        // MAGNET_INVALID_ID) ; suffit à tester le parsing tolérant.
+        return ok(json!({"magnets": out.pop().unwrap_or(Value::Null)}));
+    }
     ok(json!({"magnets": out}))
 }
 
@@ -566,8 +605,7 @@ fn default_files_for(id: u64, m: &MockMagnet, links: &mut HashMap<String, MockLi
                     filename: fname.to_string(),
                     size,
                     byte,
-                    truncate: None,
-                    fail: false,
+                    ..Default::default()
                 },
             );
             entries.push(json!({"n": fname, "s": size, "l": link}));
@@ -586,8 +624,7 @@ fn default_files_for(id: u64, m: &MockMagnet, links: &mut HashMap<String, MockLi
                 filename: fname.clone(),
                 size: m.size,
                 byte: b'B',
-                truncate: None,
-                fail: false,
+                ..Default::default()
             },
         );
         vec![json!({"n": fname, "s": m.size, "l": link})]
@@ -715,10 +752,17 @@ async fn download_handler(
         guard
             .download_requests
             .push((name.clone(), range_header.clone()));
+        if let Some((code, remaining)) = guard.expired.get_mut(&name)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return StatusCode::from_u16(*code).unwrap().into_response();
+        }
     }
     if q.get("fail").map(|v| v == "1").unwrap_or(false) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "download failed").into_response();
     }
+    let flag = |key: &str| q.get(key).map(|v| v == "1").unwrap_or(false);
     let size: u64 = q.get("size").and_then(|v| v.parse().ok()).unwrap_or(0);
     let byte: u8 = q.get("byte").and_then(|v| v.parse().ok()).unwrap_or(b'B');
     let end = q
@@ -741,23 +785,55 @@ async fn download_handler(
         return resp;
     }
     let len = (end - start) as usize;
-    let body = vec![byte; len];
     let mut resp = if start > 0 {
         StatusCode::PARTIAL_CONTENT.into_response()
     } else {
         StatusCode::OK.into_response()
     };
     if start > 0 {
+        let announced = if flag("badrange") { 0 } else { start };
         resp.headers_mut().insert(
             header::CONTENT_RANGE,
-            format!("bytes {start}-{}/{size}", end - 1).parse().unwrap(),
+            format!("bytes {announced}-{}/{size}", end - 1)
+                .parse()
+                .unwrap(),
         );
     }
-    resp.headers_mut()
-        .insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
+    let no_length = flag("nolen");
+    if !no_length {
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, len.to_string().parse().unwrap());
+    }
     resp.headers_mut()
         .insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
-    *resp.body_mut() = axum::body::Body::from(body);
+    let stall_after: Option<usize> = q.get("stall_after").and_then(|v| v.parse().ok());
+    let delay_ms: u64 = q.get("delay").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if stall_after.is_none() && delay_ms == 0 && !no_length {
+        *resp.body_mut() = axum::body::Body::from(vec![byte; len]);
+        return resp;
+    }
+    // Corps en flux : morceaux de 10 000 octets, éventuellement espacés, puis
+    // éventuellement figé (connexion ouverte, plus aucun octet).
+    let served = stall_after.map(|n| n.min(len)).unwrap_or(len);
+    let stalls = served < len;
+    let chunks: Vec<usize> = (0..served)
+        .step_by(10_000)
+        .map(|off| (served - off).min(10_000))
+        .collect();
+    let stream = futures_util::stream::iter(chunks)
+        .then(move |n| async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            Ok::<_, std::io::Error>(Bytes::from(vec![byte; n]))
+        })
+        .chain(futures_util::stream::once(async move {
+            if stalls {
+                futures_util::future::pending::<()>().await;
+            }
+            Ok::<_, std::io::Error>(Bytes::new())
+        }));
+    *resp.body_mut() = axum::body::Body::from_stream(stream);
     resp
 }
 

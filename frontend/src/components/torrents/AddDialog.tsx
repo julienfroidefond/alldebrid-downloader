@@ -37,8 +37,14 @@ export function AddDialog({
 
   useEffect(() => {
     if (!open) return;
+    // Chaque ouverture repart des valeurs par défaut (pas d’options héritées
+    // d’un ajout précédent).
     setLinks(initialMagnet || "");
     setFiles(initialFiles || []);
+    setCategory("");
+    setSavePath("");
+    setTags("");
+    setAdvanced(false);
     setPaused(addPausedDefault);
     setBusy(false);
   }, [open]);
@@ -68,16 +74,24 @@ export function AddDialog({
           errors.push(err.message);
         }
       }
-      if (files.length) {
+      // Un envoi par fichier : l’API qBittorrent répond « Ok. » dès qu’un
+      // fichier passe, ce qui ne permet pas de compter les refus.
+      for (const f of files) {
         const fd = new FormData();
-        files.forEach((f) => fd.append("torrents", f, f.name));
+        fd.append("torrents", f, f.name);
         fd.append("category", category);
         fd.append("savepath", savePath);
         fd.append("tags", tags);
         fd.append("paused", String(paused));
-        const r = await api("/api/v2/torrents/add", { method: "POST", body: fd });
-        if ((await r.text()).trim().startsWith("Ok")) added += files.length;
-        else errors.push("Fichier .torrent refusé");
+        try {
+          const r = await api("/api/v2/torrents/add", { method: "POST", body: fd });
+          const text = (await r.text()).trim();
+          if (r.ok && text.startsWith("Ok")) added++;
+          else errors.push(`${f.name} : ${text && text !== "Fails." && text.length < 200 ? text : "fichier refusé"}`);
+        } catch (err: any) {
+          if (err?.message === "SESSION") throw err;
+          errors.push(`${f.name} : ${err.message || "envoi impossible"}`);
+        }
       }
       if (added) {
         onToast(`${plural(added, "torrent envoyé", "torrents envoyés")} à AllDebrid`);

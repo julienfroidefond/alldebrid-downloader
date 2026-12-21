@@ -57,6 +57,12 @@ export type Torrent = {
   files_total?: number;
   retry_count?: number;
   next_retry_at?: number | null;
+  /** Relances automatiques consécutives déjà tentées. */
+  auto_retries?: number;
+  /** Plafond de relances automatiques atteint : plus aucune relance programmée. */
+  auto_retry_exhausted?: boolean;
+  /** Échec définitif signalé à Sonarr/Radarr : torrent retiré de l’API qBittorrent. */
+  reported_to_arr?: boolean;
   files?: TorrentFile[];
 };
 
@@ -100,6 +106,8 @@ export type Settings = {
   listen_port: number;
   web_username: string;
   web_password_set: boolean;
+  /** Identifiants fournis par l'environnement (AD_ADMIN_*) : non modifiables ici. */
+  credentials_managed_by_env: boolean;
   alldebrid_token_set: boolean;
   alldebrid_token_hint: string;
   default_save_path: string;
@@ -112,20 +120,31 @@ export type Settings = {
   add_paused_default: boolean;
   auto_retry_unavailable: boolean;
   auto_retry_interval_secs: number;
+  /** Retire de l’API qBittorrent les torrents en échec définitif pour que Sonarr/Radarr relancent une recherche. */
+  report_failures_to_arr: boolean;
+  /** Relances automatiques infructueuses avant signalement (1 à 10). */
+  report_failure_after: number;
   data_dir: string;
   version: string;
   alldebrid_user: AdUser | null;
   alldebrid_user_error: string | null;
 };
 
+/**
+ * Point de la série statistique. Côté serveur, chaque compteur est la moyenne
+ * arrondie des échantillons du seau ; seul `speed_max` est un maximum.
+ */
 export type StatsPoint = {
   ts: number;
   speed: number;
   speed_max: number;
   downloaded: number;
+  /** Vers le disque + chez AllDebrid (sans la file), comme sur le tableau de bord. */
   active: number;
   total: number;
   completed: number;
+  /** Téléchargements vers le disque. */
+  downloading: number;
   fetching: number;
   queued: number;
   errors: number;
@@ -148,7 +167,13 @@ export type Statistics = {
   bucket: number;
   samples: StatsPoint[];
   history: HistoryEntry[];
+  /** Totaux globaux (toutes périodes confondues). */
   totals: { count: number; bytes: number; first_completed_on: number | null };
+  /**
+   * Totaux exacts de la période (calculés en SQL). `history` est plafonné à
+   * `limit` entrées : `truncated` indique qu’il ne couvre pas toute la période.
+   */
+  period: { count: number; bytes: number; truncated: boolean; limit: number };
 };
 
 export type Notify = (message: string, tone?: "success" | "error" | "info") => void;
