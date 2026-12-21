@@ -49,6 +49,8 @@ export function SettingsView({
   const initial = useMemo(() => fromSettings(settings), [settings]);
   const [form, setForm] = useState<Form>(initial);
   const [password, setPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const credentialsLocked = settings.credentials_managed_by_env;
   const [busy, setBusy] = useState(false);
   useEffect(() => setForm(initial), [initial]);
 
@@ -58,13 +60,17 @@ export function SettingsView({
   async function save(extra: Record<string, unknown> = {}, message = "Réglages enregistrés") {
     setBusy(true);
     try {
+      const { web_username, ...rest } = form;
       const next = await postJson<Settings>("/api/ui/settings", {
-        ...form,
+        ...rest,
+        // Identifiants gérés par l'environnement : jamais envoyés.
+        ...(credentialsLocked ? {} : { web_username }),
         categories: form.categories.filter((c) => c.name.trim()),
-        ...(password ? { web_password: password } : {}),
+        ...(password && !credentialsLocked ? { web_password: password, current_password: currentPassword } : {}),
         ...extra,
       });
       setPassword("");
+      setCurrentPassword("");
       onSaved(next);
       onToast(message);
     } catch (e: any) {
@@ -146,14 +152,33 @@ export function SettingsView({
           <div className="form-grid">
             <div className="field">
               <label htmlFor="s-user">Identifiant de connexion</label>
-              <input id="s-user" value={form.web_username} onChange={(e) => set("web_username", e.target.value)} autoComplete="username" />
+              <input id="s-user" value={form.web_username} onChange={(e) => set("web_username", e.target.value)} autoComplete="username" disabled={credentialsLocked} />
             </div>
             <div className="field">
               <label htmlFor="s-pass">Nouveau mot de passe</label>
-              <input id="s-pass" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Inchangé" autoComplete="new-password" />
+              <input
+                id="s-pass"
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={credentialsLocked ? "Géré par l’environnement" : "Inchangé (8 caractères min.)"}
+                autoComplete="new-password"
+                minLength={8}
+                disabled={credentialsLocked}
+              />
             </div>
+            {password && !credentialsLocked && (
+              <div className="field">
+                <label htmlFor="s-pass-current">Mot de passe actuel</label>
+                <input id="s-pass-current" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" />
+              </div>
+            )}
           </div>
-          <span className="hint">Changer les identifiants déconnecte les autres sessions : pensez à mettre à jour Sonarr et Radarr.</span>
+          <span className="hint">
+            {credentialsLocked
+              ? "Identifiants définis par AD_ADMIN_USERNAME et AD_ADMIN_PASSWORD (ou AD_ADMIN_PASSWORD_FILE) : modifiez-les dans l’environnement du serveur puis redémarrez. Toutes les sessions seront alors déconnectées."
+              : "Changer les identifiants déconnecte les autres sessions : pensez à mettre à jour Sonarr et Radarr. Le mot de passe actuel est demandé pour en définir un nouveau."}
+          </span>
         </Section>
 
         <p className="settings-foot">
@@ -170,6 +195,7 @@ export function SettingsView({
               onClick={() => {
                 setForm(initial);
                 setPassword("");
+                setCurrentPassword("");
               }}
             >
               Annuler

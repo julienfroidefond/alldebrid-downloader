@@ -100,6 +100,8 @@ export type Settings = {
   listen_port: number;
   web_username: string;
   web_password_set: boolean;
+  /** Identifiants fournis par l'environnement (AD_ADMIN_*) : non modifiables ici. */
+  credentials_managed_by_env: boolean;
   alldebrid_token_set: boolean;
   alldebrid_token_hint: string;
   default_save_path: string;
