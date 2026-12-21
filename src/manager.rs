@@ -3,7 +3,7 @@ use crate::downloader::spawn_download;
 use crate::downloads::Refused;
 use crate::files_plan::{apply_file_selection, flatten_ad_files, plan_paths};
 use crate::model::{Availability, MAX_AUTO_RETRIES, Torrent, TorrentState, now};
-use crate::ops::auto_retry_torrent;
+use crate::ops::{auto_retry_torrent, resume_pending_ad_uploads};
 use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
 use std::collections::{HashMap, HashSet};
@@ -64,6 +64,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
             last_retry_scan = Instant::now();
         }
         sync_arr_failure_reports(&state).await;
+        resume_pending_ad_uploads(&state).await;
         schedule(&state).await;
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_tick).as_secs_f64().max(0.1);

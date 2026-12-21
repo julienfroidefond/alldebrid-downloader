@@ -76,7 +76,7 @@ Par défaut :
 
 Au premier lancement, ouvrez l'interface, allez dans **Réglages → Compte AllDebrid**, collez votre jeton API (disponible sur [alldebrid.com/apikeys](https://alldebrid.com/apikeys)) ou utilisez **Code PIN**, puis testez la connexion.
 
-> Un compte AllDebrid **premium** est nécessaire pour l'upload de magnets/torrents. AllDebrid limite le nombre de magnets actifs (30) et l'API est limitée en débit ; l'application interroge les statuts de façon groupée.
+> Un compte AllDebrid **premium** est nécessaire pour l'upload de magnets/torrents. AllDebrid limite le nombre de magnets actifs (30) et l'API est limitée en débit ; l'application interroge les statuts de façon groupée. Au-delà de la limite, les nouveaux torrents sont acceptés, mis en pause localement puis envoyés automatiquement dès qu'un créneau se libère.
 
 ### Variable d'environnement
 

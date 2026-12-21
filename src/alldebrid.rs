@@ -327,10 +327,10 @@ impl AllDebrid {
     pub async fn upload_torrent_file(
         &self,
         filename: &str,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) -> Result<AdUploaded, AdError> {
         let url = format!("{}/v4/magnet/upload/file", self.base);
-        let part = Part::bytes(bytes)
+        let part = Part::bytes(bytes.to_vec())
             .file_name(filename.to_string())
             .mime_str("application/x-bittorrent")
             .map_err(|e| AdError::new("BUILD_ERROR", e.to_string()))?;
@@ -571,7 +571,7 @@ mod tests {
         let mock = MockAd::start().await;
         let client = ad(&mock, "test-token");
         let uploaded = client
-            .upload_torrent_file("fake.torrent", b"torrent-content".to_vec())
+            .upload_torrent_file("fake.torrent", b"torrent-content")
             .await
             .unwrap();
         assert!(uploaded.ready);
@@ -590,7 +590,7 @@ mod tests {
             s.file_upload_error = Some(("MAGNET_INVALID_FILE".into(), "Invalid file".into()));
         });
         let err = client
-            .upload_torrent_file("bad.torrent", vec![1, 2, 3])
+            .upload_torrent_file("bad.torrent", &[1, 2, 3])
             .await
             .unwrap_err();
         assert_eq!(err.code, "MAGNET_INVALID_FILE");
