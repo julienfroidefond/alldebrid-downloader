@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const APP_VERSION: &str = "v4.6.7";
 const WEBAPI_VERSION: &str = "2.9.3";
@@ -846,6 +845,7 @@ pub async fn create_category(
             .insert(name.clone(), CategoryConfig { save_path });
     }
     state.save_config().await;
+    state.torrents.touch();
     state.log("INFO", format!("Catégorie créée : {name}"));
     ok_text("Ok.")
 }
@@ -875,6 +875,7 @@ pub async fn edit_category(
             .insert(name.clone(), CategoryConfig { save_path });
     }
     state.save_config().await;
+    state.torrents.touch();
     state.log("INFO", format!("Catégorie modifiée : {name}"));
     ok_text("Ok.")
 }
@@ -896,6 +897,7 @@ pub async fn remove_categories(
         }
     }
     state.save_config().await;
+    state.torrents.touch();
     if !names.is_empty() {
         state.log(
             "INFO",
@@ -946,8 +948,10 @@ pub async fn sync_maindata(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    // Révision lue avant l'instantané : une mutation concurrente donnera au
+    // plus une réponse complète de trop, jamais un changement manqué.
+    let cur = state.torrents.revision();
     let torrents = state.torrents.list().await;
-    let cur = state.rid.load(Ordering::Relaxed);
     if let Some(rid) = q.get("rid").and_then(|s| s.parse::<u64>().ok())
         && rid == cur
         && rid != 0
@@ -1974,10 +1978,10 @@ mod tests {
         assert_eq!(info["connection_status"], "connected");
         assert_eq!(info["queueing"], true);
 
-        app.state.rid.store(5, Ordering::Relaxed);
+        let rid = app.state.torrents.revision();
         let resp = send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await;
         let sync = body_json(resp).await;
-        assert_eq!(sync["rid"], 5);
+        assert_eq!(sync["rid"], rid);
         assert_eq!(sync["full_update"], true);
         assert_eq!(sync["torrents"]["1".repeat(40).as_str()]["name"], "one");
         assert_eq!(sync["torrents"].as_object().unwrap().len(), 3);
@@ -1988,21 +1992,94 @@ mod tests {
         // rid identique : réponse légère sans full_update.
         let resp = send(
             &router,
-            get_req("/api/v2/sync/maindata?rid=5", Some(&cookie)),
+            get_req(&format!("/api/v2/sync/maindata?rid={rid}"), Some(&cookie)),
         )
         .await;
         let sync = body_json(resp).await;
-        assert_eq!(sync["rid"], 5);
+        assert_eq!(sync["rid"], rid);
         assert!(sync.get("full_update").is_none());
 
         // rid différent : mise à jour complète.
         let resp = send(
             &router,
-            get_req("/api/v2/sync/maindata?rid=4", Some(&cookie)),
+            get_req(
+                &format!("/api/v2/sync/maindata?rid={}", rid - 1),
+                Some(&cookie),
+            ),
         )
         .await;
         let sync = body_json(resp).await;
         assert_eq!(sync["full_update"], true);
+    }
+
+    /// Non-régression : la progression d'un téléchargement (mutation déférée,
+    /// sans action utilisateur) doit changer le `rid` de `sync/maindata`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_maindata_reports_download_progress_and_category_changes() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let hash = "7".repeat(40);
+        let mut t = torrent(&hash, "seven");
+        t.state = TorrentState::Downloading;
+        t.files = vec![file("a.mkv", 1000, 0, FileStatus::Downloading, true)];
+        insert(&app, t).await;
+
+        let maindata = |rid: u64| {
+            let router = router.clone();
+            let cookie = cookie.clone();
+            async move {
+                let uri = format!("/api/v2/sync/maindata?rid={rid}");
+                body_json(send(&router, get_req(&uri, Some(&cookie))).await).await
+            }
+        };
+        let rid = body_json(send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await)
+            .await["rid"]
+            .as_u64()
+            .unwrap();
+        assert!(maindata(rid).await.get("torrents").is_none());
+
+        // Progression d'un fichier, comme le fait la tâche de téléchargement.
+        let h = app.state.torrents.handle(&hash).await.unwrap();
+        app.state
+            .torrents
+            .update_deferred(&h, |t| t.record_file_progress(0, 400))
+            .await
+            .unwrap();
+        let sync = maindata(rid).await;
+        let new_rid = sync["rid"].as_u64().unwrap();
+        assert_ne!(new_rid, rid);
+        assert_eq!(sync["full_update"], true);
+        assert_eq!(sync["torrents"][hash.as_str()]["downloaded"], 400);
+
+        // Vitesses recalculées par le gestionnaire (`update_all`).
+        app.state
+            .torrents
+            .update_all(|t| {
+                t.dlspeed = 123;
+                true
+            })
+            .await;
+        let sync = maindata(new_rid).await;
+        assert_eq!(sync["torrents"][hash.as_str()]["dlspeed"], 123);
+        let rid = sync["rid"].as_u64().unwrap();
+
+        // Catégorie créée : présente dans la réponse, donc nouvelle révision.
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/createCategory",
+                Some(&cookie),
+                &[("category", "docs"), ("savePath", "/downloads/docs")],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sync = maindata(rid).await;
+        assert_ne!(sync["rid"].as_u64().unwrap(), rid);
+        assert!(sync["categories"]["docs"].is_object());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

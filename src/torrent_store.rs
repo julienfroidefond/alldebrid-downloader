@@ -12,13 +12,31 @@
 //! `flush` (boucle du gestionnaire toutes les 2 s, et arrêt du serveur). Les
 //! écritures concurrentes sont fusionnées : une écriture déjà en cours qui a
 //! pris l'instantané après la modification suffit.
+//!
+//! Révision : chaque mutation effective incrémente un compteur ([`TorrentStore::revision`])
+//! servi comme `rid` par `sync/maindata`. Un client qui renvoie la révision
+//! courante reçoit « pas de changement » ; toute progression (y compris
+//! `update_deferred` et `update_all`) le fait donc changer. Le compteur part
+//! de 1 à chaque démarrage : un client qui envoie `rid=0` (premier appel) ou
+//! une révision d'une exécution précédente différente de la courante reçoit un
+//! état complet. Seul un client resté sur la révision 1 de l'exécution
+//! précédente (aucune mutation entre son dernier appel et l'arrêt) recevrait
+//! « pas de changement » : l'état rechargé est alors celui qu'il a déjà vu.
+//!
+//! Réveil du gestionnaire : les mutations immédiates (`insert`, `remove`,
+//! `update`, `update_many`) réveillent la boucle `manager_loop` (nouveau
+//! torrent, pause/reprise, fin de téléchargement…). Les mutations déférées
+//! (`update_deferred`, `update_all`) ne la réveillent pas : elles sont surtout
+//! faites par la boucle elle-même ou par les tâches de téléchargement à chaque
+//! bloc écrit, et la réveilleraient en permanence.
 
 use crate::model::Torrent;
 use std::collections::HashMap;
 use std::collections::hash_map::Values;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::{Mutex, Notify, RwLock};
 use uuid::Uuid;
 
 /// Référence vers une instance précise d'un torrent (hash + uid).
@@ -61,11 +79,16 @@ pub struct TorrentStore {
     legacy_path: PathBuf,
     dirty: AtomicBool,
     save_lock: Mutex<()>,
+    /// Révision servie comme `rid` par `sync/maindata` (voir l'en-tête du module).
+    revision: AtomicU64,
+    /// Réveil de la boucle du gestionnaire après une mutation immédiate.
+    wake: Arc<Notify>,
 }
 
 impl TorrentStore {
     /// Charge les torrents persistés et les remet en état après redémarrage.
-    pub fn open(db_path: PathBuf, legacy_path: PathBuf) -> Self {
+    /// `wake` est notifié après chaque mutation immédiate.
+    pub fn open(db_path: PathBuf, legacy_path: PathBuf, wake: Arc<Notify>) -> Self {
         let mut map = HashMap::new();
         for mut t in crate::storage::load_torrents(&db_path, &legacy_path) {
             if t.hash.is_empty() {
@@ -84,7 +107,20 @@ impl TorrentStore {
             legacy_path,
             dirty: AtomicBool::new(false),
             save_lock: Mutex::new(()),
+            revision: AtomicU64::new(1),
+            wake,
         }
+    }
+
+    /// Révision courante (jamais 0) : change à chaque mutation effective.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Change la révision sans modifier les torrents : pour les données hors
+    /// registre servies par `sync/maindata` (catégories).
+    pub fn touch(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Instantané d'un torrent.
@@ -120,8 +156,9 @@ impl TorrentStore {
         t.refresh_totals();
         let handle = TorrentHandle::of(&t);
         self.map.write().await.insert(t.hash.clone(), t);
-        self.mark_dirty();
+        self.mark_changed();
         self.persist().await;
+        self.wake.notify_one();
         handle
     }
 
@@ -137,8 +174,9 @@ impl TorrentStore {
             hashes.iter().filter_map(|h| map.remove(h)).collect()
         };
         if !removed.is_empty() {
-            self.mark_dirty();
+            self.mark_changed();
             self.persist().await;
+            self.wake.notify_one();
         }
         removed
     }
@@ -152,7 +190,38 @@ impl TorrentStore {
     ) -> Option<R> {
         let r = self.mutate(h, f).await?;
         self.persist().await;
+        self.wake.notify_one();
         Some(r)
+    }
+
+    /// Mutation des torrents désignés par hash (absents ignorés), en une seule
+    /// écriture. La fermeture renvoie `true` si elle a modifié le torrent ;
+    /// renvoie `true` si au moins un torrent a été modifié (le gestionnaire
+    /// est alors réveillé).
+    pub async fn update_many(
+        &self,
+        hashes: &[String],
+        mut f: impl FnMut(&mut Torrent) -> bool,
+    ) -> bool {
+        let changed = {
+            let mut map = self.map.write().await;
+            let mut changed = false;
+            for hash in hashes {
+                if let Some(t) = map.get_mut(hash)
+                    && f(t)
+                {
+                    t.refresh_totals();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.mark_changed();
+            self.persist().await;
+            self.wake.notify_one();
+        }
+        changed
     }
 
     /// Comme [`TorrentStore::update`], mais persistée au prochain `flush`
@@ -178,7 +247,7 @@ impl TorrentStore {
             }
         }
         if changed {
-            self.mark_dirty();
+            self.mark_changed();
         }
     }
 
@@ -190,6 +259,7 @@ impl TorrentStore {
         if let Some(t) = map.get_mut(hash) {
             f(t);
             t.refresh_totals();
+            self.mark_changed();
         }
     }
 
@@ -213,12 +283,14 @@ impl TorrentStore {
         {
             map.insert(t.hash.clone(), t);
         }
-        self.mark_dirty();
+        self.mark_changed();
         Some(r)
     }
 
-    fn mark_dirty(&self) {
+    /// Mutation effective : écriture à faire et nouvelle révision.
+    fn mark_changed(&self) {
         self.dirty.store(true, Ordering::SeqCst);
+        self.touch();
     }
 
     async fn persist(&self) {
@@ -238,7 +310,11 @@ mod tests {
     use crate::test_support::TempDir;
 
     fn open(dir: &TempDir) -> TorrentStore {
-        TorrentStore::open(dir.child("data.sqlite"), dir.child("torrents.json"))
+        open_with(dir, Arc::new(Notify::new()))
+    }
+
+    fn open_with(dir: &TempDir, wake: Arc<Notify>) -> TorrentStore {
+        TorrentStore::open(dir.child("data.sqlite"), dir.child("torrents.json"), wake)
     }
 
     fn torrent(hash: &str, uid: &str) -> Torrent {
@@ -372,6 +448,103 @@ mod tests {
             .await;
         assert_eq!(removed.len(), 2);
         assert!(open(&dir).list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn revision_changes_on_each_effective_mutation_only() {
+        let dir = TempDir::new();
+        let store = open(&dir);
+        assert_eq!(store.revision(), 1);
+
+        // Chaque mutation effective avance la révision d'au moins 1.
+        let mut rev = store.revision();
+        let mut bumped = |store: &TorrentStore, what: &str| {
+            let cur = store.revision();
+            assert!(cur > rev, "{what} doit changer la révision");
+            rev = cur;
+        };
+        let h = store.insert(torrent("h", "u")).await;
+        bumped(&store, "insert");
+        store.update(&h, |t| t.name = "a".into()).await.unwrap();
+        bumped(&store, "update");
+        store.update_deferred(&h, |t| t.dlspeed = 5).await.unwrap();
+        bumped(&store, "update_deferred");
+        store
+            .update_all(|t| {
+                t.dlspeed = 0;
+                true
+            })
+            .await;
+        bumped(&store, "update_all avec changement");
+        assert!(store.update_many(&["h".to_string()], Torrent::pause).await);
+        bumped(&store, "update_many");
+        store.update(&h, |t| t.hash = "h2".into()).await.unwrap();
+        bumped(&store, "réindexation");
+        store.touch();
+        bumped(&store, "touch");
+        store.remove("h2").await.unwrap();
+        bumped(&store, "remove");
+
+        // Lectures, mutations sans effet et écriture disque : révision inchangée.
+        let _h = store.insert(torrent("x", "ux")).await;
+        let rev = store.revision();
+        store.get("x").await;
+        store.list().await;
+        store.read(|ts| ts.count()).await;
+        store.hashes().await;
+        store.handle("x").await;
+        store.flush().await;
+        store.update_all(|_| false).await;
+        assert!(!store.update_many(&["absent".to_string()], |_| true).await);
+        assert!(!store.update_many(&["x".to_string()], |_| false).await);
+        let stale = TorrentHandle::new("x", "autre-uid");
+        assert!(
+            store
+                .update(&stale, |t| t.name = "z".into())
+                .await
+                .is_none()
+        );
+        assert!(store.update_deferred(&stale, |_| ()).await.is_none());
+        assert!(store.remove("absent").await.is_none());
+        assert!(store.remove_many(&[]).await.is_empty());
+        assert_eq!(store.revision(), rev);
+    }
+
+    /// Vrai si le gestionnaire a été réveillé depuis le dernier appel.
+    async fn woken(wake: &Notify) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(20), wake.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn immediate_mutations_wake_the_manager_deferred_ones_do_not() {
+        let dir = TempDir::new();
+        let wake = Arc::new(Notify::new());
+        let store = open_with(&dir, wake.clone());
+        assert!(!woken(&wake).await);
+
+        let h = store.insert(torrent("h", "u")).await;
+        assert!(woken(&wake).await, "insert");
+        store.update(&h, |t| t.name = "a".into()).await;
+        assert!(woken(&wake).await, "update");
+        store.update_many(&["h".to_string()], Torrent::pause).await;
+        assert!(woken(&wake).await, "update_many");
+
+        // Mutations fréquentes (progression, vitesses) : pas de réveil, sinon
+        // la boucle qui les fait se relancerait sans fin.
+        store.update_deferred(&h, |t| t.dlspeed = 1).await;
+        store
+            .update_all(|t| {
+                t.dlspeed = 0;
+                true
+            })
+            .await;
+        store.touch();
+        assert!(!woken(&wake).await, "mutations déférées");
+
+        store.remove("h").await;
+        assert!(woken(&wake).await, "remove");
     }
 
     #[tokio::test]

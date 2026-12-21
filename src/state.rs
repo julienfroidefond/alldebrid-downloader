@@ -9,8 +9,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -65,8 +65,8 @@ pub struct AppState {
     pub controls: Mutex<HashMap<String, DownloadControl>>,
     /// Compte AllDebrid : utilisateur, PIN en attente, déduplication des erreurs.
     pub ad_account: AdAccount,
-    pub notify: Notify,
-    pub rid: AtomicU64,
+    /// Réveil de `manager_loop` ; partagé avec le registre des torrents.
+    pub notify: Arc<Notify>,
     #[allow(dead_code)]
     started_at: i64,
     pub http: Client,
@@ -102,7 +102,8 @@ impl AppState {
         let persisted_logs = crate::storage::load_logs(&db_path);
         let sessions = Sessions::new(db_path.clone());
         let stats = StatsHistory::new(db_path.clone());
-        let torrents = TorrentStore::open(db_path.clone(), state_path);
+        let notify = Arc::new(Notify::new());
+        let torrents = TorrentStore::open(db_path.clone(), state_path, notify.clone());
         torrents.read(|ts| stats.backfill_history(ts)).await;
         Self {
             data_dir,
@@ -115,8 +116,7 @@ impl AppState {
             stats,
             controls: Mutex::new(HashMap::new()),
             ad_account: AdAccount::default(),
-            notify: Notify::new(),
-            rid: AtomicU64::new(0),
+            notify,
             started_at: now(),
             http,
             api_base,
@@ -172,6 +172,9 @@ impl AppState {
         }
     }
 
+    /// Réveille `manager_loop` pour un événement qui n'est pas une mutation
+    /// de torrent (réglages modifiés, fin d'une tâche de téléchargement…) :
+    /// les mutations immédiates du registre réveillent déjà la boucle.
     pub fn notify_worker(&self) {
         self.notify.notify_one();
     }

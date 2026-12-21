@@ -133,7 +133,6 @@ pub async fn add_magnet(
     }
 
     let handle = state.torrents.insert(t).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     state.log(
         "INFO",
         format!(
@@ -160,7 +159,6 @@ pub async fn add_magnet(
                 return Ok(uploaded.hash.to_lowercase());
             };
             let id = uploaded.id;
-            state.rid.fetch_add(1, Ordering::Relaxed);
             state.log(
                 "INFO",
                 format!(
@@ -172,7 +170,6 @@ pub async fn add_magnet(
                     }
                 ),
             );
-            state.notify_worker();
             Ok(hash)
         }
         Err(e) => {
@@ -249,7 +246,6 @@ pub async fn add_torrent_file(
         t.name = safe_filename;
     }
     state.torrents.insert(t).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     state.log(
         "INFO",
         format!(
@@ -257,7 +253,6 @@ pub async fn add_torrent_file(
             uploaded.name, uploaded.id
         ),
     );
-    state.notify_worker();
     Ok(hash)
 }
 
@@ -394,10 +389,8 @@ pub async fn add_direct(
         ..Default::default()
     };
     state.torrents.insert(torrent).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     let host = parsed.host_str().unwrap_or("hôte inconnu");
     state.log("INFO", format!("Lien direct ajouté vers {host}"));
-    state.notify_worker();
     Ok(hash)
 }
 
@@ -479,8 +472,6 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
             ),
         );
     }
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    state.notify_worker();
 }
 
 /// Hashes visés par une opération groupée (`all` désigne tous les torrents).
@@ -496,30 +487,14 @@ async fn resolve_hashes(state: &Arc<AppState>, hashes: &[String]) -> Vec<String>
     }
 }
 
-/// Applique une transition à chaque torrent visé ; une seule écriture finale.
-async fn update_each(
-    state: &Arc<AppState>,
-    hashes: &[String],
-    mut f: impl FnMut(&mut Torrent) -> bool,
-) -> bool {
-    let mut changed = false;
-    for hash in hashes {
-        if let Some(h) = state.torrents.handle(hash).await {
-            changed |= state.torrents.update_deferred(&h, &mut f).await == Some(true);
-        }
-    }
-    state.torrents.flush().await;
-    changed
-}
-
 pub async fn set_category(state: &Arc<AppState>, hashes: &[String], category: &str) {
-    update_each(state, hashes, |t| {
-        t.category = category.to_string();
-        true
-    })
-    .await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    state.notify_worker();
+    state
+        .torrents
+        .update_many(hashes, |t| {
+            t.category = category.to_string();
+            true
+        })
+        .await;
 }
 
 pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {
@@ -532,19 +507,15 @@ pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {
             }
         }
     }
-    if update_each(state, &list, Torrent::pause).await {
-        state.rid.fetch_add(1, Ordering::Relaxed);
+    if state.torrents.update_many(&list, Torrent::pause).await {
         state.log("INFO", "Torrent(s) mis en pause");
-        state.notify_worker();
     }
 }
 
 pub async fn resume_torrents(state: &Arc<AppState>, hashes: &[String]) {
     let list = resolve_hashes(state, hashes).await;
-    if update_each(state, &list, Torrent::resume).await {
-        state.rid.fetch_add(1, Ordering::Relaxed);
+    if state.torrents.update_many(&list, Torrent::resume).await {
         state.log("INFO", "Torrent(s) repris");
-        state.notify_worker();
     }
 }
 
@@ -568,7 +539,6 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
             "INFO",
             format!("Nouvelle tentative de téléchargement : {}", t.name),
         );
-        state.notify_worker();
         return Ok(());
     }
 
@@ -577,7 +547,6 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
             .torrents
             .update(&handle, Torrent::retry_file_listing)
             .await;
-        state.notify_worker();
         return Ok(());
     }
 
@@ -606,7 +575,6 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
                 "INFO",
                 format!("Relance du magnet sur AllDebrid : {}", t.name),
             );
-            state.notify_worker();
             return Ok(());
         }
         state.log(

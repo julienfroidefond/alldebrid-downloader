@@ -43,6 +43,7 @@ pub fn spawn_download(
                 controls.remove(&hash);
             }
         }
+        // Fin de tâche (hors registre) : un emplacement de téléchargement se libère.
         state.notify_worker();
     });
 }
@@ -230,12 +231,10 @@ async fn finish_download(state: &Arc<AppState>, h: &TorrentHandle) {
     else {
         return;
     };
-    state.rid.fetch_add(1, Ordering::Relaxed);
     if let Some(t) = &finished {
         state.stats.record_completion(t).await;
         state.log("INFO", format!("Téléchargement terminé : {}", t.name));
     }
-    state.notify_worker();
 }
 
 async fn fail_torrent(state: &Arc<AppState>, h: &TorrentHandle, msg: String) {
