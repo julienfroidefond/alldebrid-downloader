@@ -155,52 +155,61 @@ async fn run_download(
         return;
     }
 
-    if t.extract {
-        let archives: Vec<PathBuf> = t
-            .files
-            .iter()
-            .filter(|file| file.selected)
-            .filter_map(|file| crate::config::safe_join(&base_dir, &file.rel_path))
-            .filter(|path| crate::extract::is_archive(path))
-            .collect();
-        if !archives.is_empty() {
-            state.torrents.update(&h, Torrent::start_extraction).await;
-            match crate::extract::extract_archives(&base_dir, &archives, &t.extract_extensions)
-                .await
-            {
-                Ok(extracted) => {
-                    let files: Vec<TorrentFile> = extracted
-                        .iter()
-                        .filter_map(|file| {
-                            file.path
-                                .strip_prefix(&base_dir)
-                                .ok()
-                                .map(|rel| TorrentFile {
-                                    name: rel.to_string_lossy().to_string(),
-                                    rel_path: rel.to_string_lossy().to_string(),
-                                    size: file.size,
-                                    selected: true,
-                                    downloaded: file.size,
-                                    status: FileStatus::Done,
-                                    ..Default::default()
-                                })
-                        })
-                        .collect();
-                    let content_path = base_dir.to_string_lossy().to_string();
-                    state
-                        .torrents
-                        .update_deferred(&h, |cur| cur.replace_with_extracted(files, content_path))
-                        .await;
-                }
-                Err(error) => {
-                    fail_torrent(&state, &h, error).await;
-                    return;
-                }
-            }
-        }
+    // Tous les fichiers sélectionnés sont téléchargés : étapes post-téléchargement.
+    if let Err(error) = extract_downloaded_archives(&state, &h, &t, &base_dir).await {
+        fail_torrent(&state, &h, error).await;
+        return;
     }
-
     finish_download(&state, &h).await;
+}
+
+/// Étape post-téléchargement : extrait les archives téléchargées si le job le
+/// demande, et remplace la liste des fichiers par le contenu extrait.
+async fn extract_downloaded_archives(
+    state: &Arc<AppState>,
+    h: &TorrentHandle,
+    t: &Torrent,
+    base_dir: &Path,
+) -> Result<(), String> {
+    if !t.extract {
+        return Ok(());
+    }
+    let archives: Vec<PathBuf> = t
+        .files
+        .iter()
+        .filter(|file| file.selected)
+        .filter_map(|file| crate::config::safe_join(base_dir, &file.rel_path))
+        .filter(|path| crate::extract::is_archive(path))
+        .collect();
+    if archives.is_empty() {
+        return Ok(());
+    }
+    state.torrents.update(h, Torrent::start_extraction).await;
+    let extracted =
+        crate::extract::extract_archives(base_dir, &archives, &t.extract_extensions).await?;
+    let files: Vec<TorrentFile> = extracted
+        .iter()
+        .filter_map(|file| {
+            file.path
+                .strip_prefix(base_dir)
+                .ok()
+                .map(|rel| TorrentFile {
+                    name: rel.to_string_lossy().to_string(),
+                    rel_path: rel.to_string_lossy().to_string(),
+                    size: file.size,
+                    selected: true,
+                    downloaded: file.size,
+                    status: FileStatus::Done,
+                    ..Default::default()
+                })
+        })
+        .collect();
+    let content_path = base_dir.to_string_lossy().to_string();
+    state
+        .torrents
+        .update_deferred(h, |cur| cur.replace_with_extracted(files, content_path))
+        .await;
+    Ok(())
 }
 
 /// Clôture du job : terminé si tous les fichiers sélectionnés sont prêts,
@@ -1003,6 +1012,73 @@ mod tests {
                 .len(),
             1234
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_download_extraction_runs_only_for_archives() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.register_link("https://alldebrid.com/f/plain", "plain.mkv", 1000, b'M');
+            s.register_link("https://alldebrid.com/f/pack", "pack.zip", 1000, b'Z');
+        });
+        let save = app.dir.child("downloads");
+
+        // Extraction demandée mais aucune archive : le job se termine normalement.
+        let u1 = uid();
+        let mut t1 = make_torrent(
+            &"c".repeat(40),
+            &u1,
+            &save,
+            &save,
+            &save.join("plain.mkv"),
+            vec![file(
+                "plain.mkv",
+                "https://alldebrid.com/f/plain",
+                1000,
+                true,
+            )],
+        );
+        t1.extract = true;
+        let h1 = insert(&app, t1).await;
+        run_download(
+            app.state.clone(),
+            TorrentHandle::new(h1.clone(), u1),
+            "test-token".into(),
+            CancellationToken::new(),
+        )
+        .await;
+        let s1 = app.state.torrents.get(&h1).await.unwrap();
+        assert_eq!(s1.state, TorrentState::Completed);
+        assert_eq!(s1.files.len(), 1);
+        assert_eq!(s1.files[0].rel_path, "plain.mkv");
+
+        // Archive illisible : l'étape d'extraction échoue après le téléchargement.
+        let u2 = uid();
+        let mut t2 = make_torrent(
+            &"d".repeat(40),
+            &u2,
+            &save,
+            &save,
+            &save.join("pack.zip"),
+            vec![file("pack.zip", "https://alldebrid.com/f/pack", 1000, true)],
+        );
+        t2.extract = true;
+        t2.extract_extensions = vec!["mkv".into()];
+        let h2 = insert(&app, t2).await;
+        run_download(
+            app.state.clone(),
+            TorrentHandle::new(h2.clone(), u2),
+            "test-token".into(),
+            CancellationToken::new(),
+        )
+        .await;
+        let s2 = app.state.torrents.get(&h2).await.unwrap();
+        assert_eq!(s2.state, TorrentState::Error);
+        assert_eq!(s2.ad_status, "Extraction des archives…");
+        assert!(s2.error.unwrap().contains("Extraction impossible"));
+        assert_eq!(s2.files[0].status, FileStatus::Done);
+        assert!(save.join("pack.zip").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
