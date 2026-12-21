@@ -18,6 +18,9 @@ export type TorrentState =
   | "completed"
   | "error";
 
+/** Where a torrent sits in the pipeline: AllDebrid (cloud) → disk (local). Computed server-side. */
+export type Phase = "cloud" | "local" | "waiting" | "paused" | "done" | "problem";
+
 export type Torrent = {
   hash: string;
   name: string;
@@ -35,6 +38,13 @@ export type Torrent = {
   tags?: string;
   error?: string | null;
   stage?: string;
+  phase: Phase;
+  /** Selected size, falling back to the total size while unknown. */
+  effective_size: number;
+  /** AllDebrid-side progress (0–1). */
+  cloud_progress: number;
+  /** Archive extraction in progress (no byte progress). */
+  extracting: boolean;
   save_path?: string;
   content_path?: string;
   ad_status?: string;

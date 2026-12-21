@@ -2,7 +2,7 @@ use crate::alldebrid::AdUserInfo;
 use crate::auth::{cookie_value, is_authenticated};
 use crate::config::{CategoryConfig, absolutize, normalize_extensions};
 use crate::manager::refresh_alldebrid_user;
-use crate::model::{Availability, Torrent, TorrentState, now};
+use crate::model::{Availability, Phase, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::{AppState, LogEntry};
 use axum::Json;
@@ -40,63 +40,14 @@ pub struct TorrentView {
     files_done: usize,
     files_total: usize,
     stage: String,
+    phase: Phase,
+    effective_size: u64,
+    cloud_progress: f64,
+    extracting: bool,
 }
 
 impl TorrentView {
     fn from_torrent(t: &Torrent) -> Self {
-        let stage = match t.state {
-            TorrentState::Completed => "Terminé".to_string(),
-            TorrentState::Paused => "En pause".to_string(),
-            TorrentState::Error => {
-                if t.availability == Availability::Unavailable {
-                    "Indisponible".to_string()
-                } else {
-                    "Erreur".to_string()
-                }
-            }
-            TorrentState::Queued => {
-                if t.ad_ready && t.files_fetched {
-                    "En attente d'un créneau de téléchargement".to_string()
-                } else {
-                    "En attente".to_string()
-                }
-            }
-            TorrentState::Fetching => {
-                if t.ad_ready && !t.files_fetched {
-                    "Récupération des fichiers AllDebrid…".to_string()
-                } else if t.ad_status.starts_with("Envoi") {
-                    "Envoi à AllDebrid…".to_string()
-                } else if t.alldebrid_id.is_none() {
-                    "En attente d'AllDebrid…".to_string()
-                } else {
-                    let mut s = format!(
-                        "AllDebrid : {}",
-                        if t.ad_status.trim().is_empty() {
-                            "en file"
-                        } else {
-                            t.ad_status.trim()
-                        }
-                    );
-                    if let Some(seed) = t.seeders {
-                        s.push_str(&format!(" · {seed} pair(s)"));
-                    }
-                    if t.total_size > 0 && t.ad_downloaded > 0 {
-                        let pct = (t.ad_downloaded as f64 / t.total_size as f64 * 100.0)
-                            .clamp(0.0, 100.0);
-                        s.push_str(&format!(" · {pct:.0}%"));
-                    }
-                    s
-                }
-            }
-            TorrentState::Downloading => {
-                let selected = t.files.iter().filter(|f| f.selected).count();
-                if selected > 1 {
-                    "Téléchargement des fichiers…".to_string()
-                } else {
-                    "Téléchargement en cours".to_string()
-                }
-            }
-        };
         let files_total = t.files.iter().filter(|f| f.selected).count();
         let files_done = t
             .files
@@ -110,7 +61,11 @@ impl TorrentView {
             age_seconds: (now() - t.added_on).max(0),
             files_done,
             files_total,
-            stage,
+            stage: t.stage_label(),
+            phase: t.phase(),
+            effective_size: t.effective_size(),
+            cloud_progress: t.cloud_progress(),
+            extracting: t.is_extracting(),
             torrent: t.clone(),
         }
     }
@@ -1071,6 +1026,9 @@ mod tests {
         let f = find("fetching");
         assert_eq!(f["stage"], "AllDebrid : Downloading · 7 pair(s) · 50%");
         assert_eq!(f["qbit_state"], "downloading");
+        assert_eq!(f["phase"], "cloud");
+        assert!((f["cloud_progress"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(f["extracting"], false);
         assert!(f["eta_seconds"].is_null());
         assert!(f["age_seconds"].as_i64().unwrap() >= 0);
 
@@ -1081,6 +1039,13 @@ mod tests {
         assert_eq!(d["files_done"], 1);
         assert_eq!(d["files_total"], 2);
         assert_eq!(d["stage"], "Téléchargement des fichiers…");
+        assert_eq!(d["phase"], "local");
+        assert_eq!(d["cloud_progress"], 1.0);
+        assert_eq!(find("queued")["phase"], "waiting");
+        assert_eq!(find("paused")["phase"], "paused");
+        assert_eq!(find("completed")["phase"], "done");
+        assert_eq!(find("unavailable")["phase"], "problem");
+        assert_eq!(find("errored")["phase"], "problem");
 
         assert_eq!(
             find("queued")["stage"],

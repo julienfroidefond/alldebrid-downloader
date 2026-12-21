@@ -73,13 +73,9 @@ fn split_hashes(s: &str) -> Vec<String> {
 }
 
 fn torrent_to_qbit(t: &Torrent) -> Value {
-    let size = if t.size > 0 { t.size } else { t.total_size };
+    let size = t.effective_size();
     let progress = t.progress();
-    let downloaded = if t.state == TorrentState::Completed && size > 0 {
-        size
-    } else {
-        t.downloaded
-    };
+    let downloaded = t.effective_downloaded();
     let ratio = if t.state == TorrentState::Completed {
         1.0
     } else {
@@ -88,11 +84,6 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
     let amount_left = size.saturating_sub(downloaded);
     let eta = t.eta_seconds().map(|e| e as i64).unwrap_or(8640000);
     let now_ts = now();
-    let content_path = if t.content_path.is_empty() {
-        t.save_path.clone()
-    } else {
-        t.content_path.clone()
-    };
     let availability = match t.availability {
         Availability::Available => 1.0,
         _ => 0.0,
@@ -132,7 +123,7 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
         "ratio_limit": 1.0,
         "alt_speed": false,
         "last_activity": t.last_activity,
-        "content_path": content_path,
+        "content_path": t.effective_content_path(),
         "root_path": &t.save_path,
         "amount_left": amount_left,
         "auto_tmm": false,
@@ -727,13 +718,9 @@ pub async fn torrents_properties(
     let Some(t) = state.snapshot(&hash).await else {
         return (StatusCode::NOT_FOUND, "Torrent not found").into_response();
     };
-    let size = if t.size > 0 { t.size } else { t.total_size };
+    let size = t.effective_size();
     let progress = t.progress();
-    let downloaded = if t.state == TorrentState::Completed && size > 0 {
-        size
-    } else {
-        t.downloaded
-    };
+    let downloaded = t.effective_downloaded();
     let now_ts = now();
     Json(json!({
         "hash": &t.hash,
