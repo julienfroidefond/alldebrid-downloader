@@ -4,14 +4,15 @@
 use crate::config::Config;
 use crate::model::Torrent;
 use crate::state::LogEntry;
-use crate::stats::{HistoryEntry, HistoryTotals, SampleCounts, StatsSample};
+use crate::stats::{HistoryEntry, HistoryPeriod, HistoryTotals, SampleCounts, StatsSample};
 use rusqlite::{Connection, params};
 use std::path::Path;
 
 const CONFIG_KEY: &str = "config";
 /// Durée de rétention des échantillons statistiques.
 const SAMPLES_RETENTION_SECS: i64 = 30 * 24 * 3600;
-/// Nombre maximal d'entrées d'historique renvoyées.
+/// Nombre maximal d'entrées d'historique détaillées renvoyées (les totaux de
+/// la période, eux, portent sur toutes les entrées ; cf. [`HistoryPeriod`]).
 const HISTORY_LIMIT: i64 = 5000;
 
 /// Crée toutes les tables (idempotent) et applique les migrations de colonnes.
@@ -43,7 +44,8 @@ pub fn init(path: &Path) {
             fetching INTEGER NOT NULL DEFAULT 0,
             queued INTEGER NOT NULL DEFAULT 0,
             errors INTEGER NOT NULL DEFAULT 0,
-            paused INTEGER NOT NULL DEFAULT 0
+            paused INTEGER NOT NULL DEFAULT 0,
+            downloading INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts);
         CREATE TABLE IF NOT EXISTS history (
@@ -70,6 +72,23 @@ pub fn init(path: &Path) {
     for column in ["completed", "fetching", "queued", "errors", "paused"] {
         let _ = conn.execute(
             &format!("ALTER TABLE samples ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+            [],
+        );
+    }
+    // Migration de la colonne `downloading` (exécutée une seule fois : l'ALTER
+    // échoue ensuite). Les anciens échantillons comptaient la file d'attente
+    // dans `active` : on en déduit `downloading` ligne par ligne, puis on
+    // aligne `active` sur la définition du tableau de bord (sans file).
+    if conn
+        .execute(
+            "ALTER TABLE samples ADD COLUMN downloading INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .is_ok()
+    {
+        let _ = conn.execute(
+            "UPDATE samples SET downloading = MAX(active - fetching - queued, 0),
+                                active = MAX(active - queued, 0)",
             [],
         );
     }
@@ -263,8 +282,9 @@ pub fn insert_sample(db_path: &Path, ts: i64, c: &SampleCounts) {
     };
     let inserted = conn.execute(
         "INSERT OR REPLACE INTO samples
-         (ts, speed, downloaded, active, total, completed, fetching, queued, errors, paused)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         (ts, speed, downloaded, active, total, completed, fetching, queued, errors, paused,
+          downloading)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             ts,
             c.speed as i64,
@@ -276,6 +296,7 @@ pub fn insert_sample(db_path: &Path, ts: i64, c: &SampleCounts) {
             c.queued as i64,
             c.errors as i64,
             c.paused as i64,
+            c.downloading as i64,
         ],
     );
     if inserted.is_ok() {
@@ -287,14 +308,23 @@ pub fn insert_sample(db_path: &Path, ts: i64, c: &SampleCounts) {
 }
 
 /// Échantillons depuis `since`, agrégés par seaux de `bucket` secondes.
+///
+/// Toutes les colonnes sont agrégées de la même façon : moyenne arrondie sur
+/// le seau (cohérente entre colonnes, contrairement à un maximum pris colonne
+/// par colonne qui pouvait mêler des instants différents). Seule la pointe de
+/// débit (`speed_max`) est un maximum.
 pub fn load_samples(db_path: &Path, since: i64, bucket: i64) -> Vec<StatsSample> {
     let Ok(conn) = Connection::open(db_path) else {
         return Vec::new();
     };
     let Ok(mut stmt) = conn.prepare(
-        "SELECT (ts / ?2) * ?2 AS b, CAST(AVG(speed) AS INTEGER), MAX(downloaded), MAX(active),
-                MAX(total), MAX(completed), MAX(fetching), MAX(queued), MAX(errors),
-                MAX(paused), MAX(speed)
+        "SELECT (ts / ?2) * ?2 AS b,
+                CAST(ROUND(AVG(speed)) AS INTEGER), CAST(ROUND(AVG(downloaded)) AS INTEGER),
+                CAST(ROUND(AVG(active)) AS INTEGER), CAST(ROUND(AVG(total)) AS INTEGER),
+                CAST(ROUND(AVG(completed)) AS INTEGER), CAST(ROUND(AVG(fetching)) AS INTEGER),
+                CAST(ROUND(AVG(queued)) AS INTEGER), CAST(ROUND(AVG(errors)) AS INTEGER),
+                CAST(ROUND(AVG(paused)) AS INTEGER), MAX(speed),
+                CAST(ROUND(AVG(downloading)) AS INTEGER)
          FROM samples WHERE ts >= ?1 GROUP BY b ORDER BY b",
     ) else {
         return Vec::new();
@@ -307,6 +337,7 @@ pub fn load_samples(db_path: &Path, since: i64, bucket: i64) -> Vec<StatsSample>
             active: row.get::<_, i64>(3)?.max(0) as usize,
             total: row.get::<_, i64>(4)?.max(0) as usize,
             completed: row.get::<_, i64>(5)?.max(0) as usize,
+            downloading: row.get::<_, i64>(11)?.max(0) as usize,
             fetching: row.get::<_, i64>(6)?.max(0) as usize,
             queued: row.get::<_, i64>(7)?.max(0) as usize,
             errors: row.get::<_, i64>(8)?.max(0) as usize,
@@ -345,10 +376,22 @@ pub fn insert_history(db_path: &Path, entries: &[HistoryEntry]) {
     }
 }
 
-/// Téléchargements terminés depuis `since` (plus récents d'abord) et totaux globaux.
-pub fn load_history(db_path: &Path, since: i64) -> (Vec<HistoryEntry>, HistoryTotals) {
+/// Téléchargements terminés depuis `since` (plus récents d'abord, au plus
+/// [`HISTORY_LIMIT`]), totaux globaux et totaux exacts de la période.
+pub fn load_history(
+    db_path: &Path,
+    since: i64,
+) -> (Vec<HistoryEntry>, HistoryTotals, HistoryPeriod) {
+    load_history_limited(db_path, since, HISTORY_LIMIT)
+}
+
+fn load_history_limited(
+    db_path: &Path,
+    since: i64,
+    limit: i64,
+) -> (Vec<HistoryEntry>, HistoryTotals, HistoryPeriod) {
     let Ok(conn) = Connection::open(db_path) else {
-        return (Vec::new(), HistoryTotals::default());
+        return Default::default();
     };
     let totals = conn
         .query_row(
@@ -363,14 +406,29 @@ pub fn load_history(db_path: &Path, since: i64) -> (Vec<HistoryEntry>, HistoryTo
             },
         )
         .unwrap_or_default();
+    let mut period = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM history WHERE completed_on >= ?1",
+            params![since],
+            |row| {
+                Ok(HistoryPeriod {
+                    count: row.get::<_, i64>(0)?.max(0) as u64,
+                    bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap_or_default();
+    period.limit = limit.max(0) as u64;
+    period.truncated = period.count > period.limit;
     let Ok(mut stmt) = conn.prepare(
         "SELECT hash, name, category, size, files, added_on, ready_on, completed_on
          FROM history WHERE completed_on >= ?1 ORDER BY completed_on DESC LIMIT ?2",
     ) else {
-        return (Vec::new(), totals);
+        return (Vec::new(), totals, period);
     };
     let items = stmt
-        .query_map(params![since, HISTORY_LIMIT], |row| {
+        .query_map(params![since, limit], |row| {
             Ok(HistoryEntry {
                 hash: row.get(0)?,
                 name: row.get(1)?,
@@ -384,7 +442,7 @@ pub fn load_history(db_path: &Path, since: i64) -> (Vec<HistoryEntry>, HistoryTo
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default();
-    (items, totals)
+    (items, totals, period)
 }
 
 #[cfg(test)]
@@ -408,5 +466,99 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].total, 5);
         assert_eq!(samples[0].paused, 0);
+        // Ancien format : `active` incluait la file ; rien en file ici.
+        assert_eq!(samples[0].downloading, 4);
+        assert_eq!(samples[0].active, 4);
+    }
+
+    #[test]
+    fn downloading_migration_splits_queue_from_active_once() {
+        let dir = TempDir::new();
+        let path = dir.child("data.sqlite");
+        let conn = super::Connection::open(&path).unwrap();
+        // Schéma antérieur à `downloading` : active = vers le disque + AllDebrid + file.
+        conn.execute_batch(
+            "CREATE TABLE samples (ts INTEGER PRIMARY KEY, speed INTEGER NOT NULL,
+             downloaded INTEGER NOT NULL, active INTEGER NOT NULL, total INTEGER NOT NULL,
+             completed INTEGER NOT NULL DEFAULT 0, fetching INTEGER NOT NULL DEFAULT 0,
+             queued INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0,
+             paused INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO samples (ts, speed, downloaded, active, total, fetching, queued)
+             VALUES (10, 0, 0, 6, 9, 2, 3);",
+        )
+        .unwrap();
+        drop(conn);
+        super::init(&path);
+        // Une seconde initialisation ne doit pas réappliquer la migration.
+        super::init(&path);
+        let s = &super::load_samples(&path, 0, 1)[0];
+        assert_eq!(s.downloading, 1);
+        assert_eq!(s.fetching, 2);
+        assert_eq!(s.queued, 3);
+        assert_eq!(s.active, 3, "active = vers le disque + AllDebrid");
+    }
+
+    #[test]
+    fn samples_are_averaged_consistently_per_bucket() {
+        let dir = TempDir::new();
+        let path = dir.child("data.sqlite");
+        super::init(&path);
+        let counts =
+            |downloading: usize, fetching: usize, queued: usize, speed: u64| super::SampleCounts {
+                speed,
+                active: downloading + fetching,
+                downloading,
+                fetching,
+                queued,
+                ..Default::default()
+            };
+        // Deux instants d'un même seau de 100 s : les maxima par colonne
+        // (3 vers le disque, 3 chez AllDebrid) ne se sont jamais produits ensemble.
+        super::insert_sample(&path, 1_000, &counts(3, 0, 1, 100));
+        super::insert_sample(&path, 1_050, &counts(0, 3, 2, 300));
+        super::insert_sample(&path, 1_100, &counts(1, 1, 0, 50));
+        let samples = super::load_samples(&path, 0, 100);
+        assert_eq!(samples.len(), 2);
+        let first = &samples[0];
+        assert_eq!(first.ts, 1_000);
+        // Moyennes arrondies (1,5 → 2) et cohérentes entre colonnes.
+        assert_eq!(first.downloading, 2);
+        assert_eq!(first.fetching, 2);
+        assert_eq!(first.queued, 2);
+        assert_eq!(first.active, 3);
+        assert_eq!(first.speed, 200);
+        assert_eq!(first.speed_max, 300, "la pointe reste un maximum");
+        assert_eq!(samples[1].downloading, 1);
+    }
+
+    #[test]
+    fn history_period_totals_cover_the_whole_period_when_truncated() {
+        let dir = TempDir::new();
+        let path = dir.child("data.sqlite");
+        super::init(&path);
+        let entries: Vec<super::HistoryEntry> = (0..5)
+            .map(|i| super::HistoryEntry {
+                hash: format!("h{i}"),
+                name: format!("n{i}"),
+                category: String::new(),
+                size: 100,
+                files: 1,
+                added_on: 0,
+                ready_on: None,
+                completed_on: 1_000 + i,
+            })
+            .collect();
+        super::insert_history(&path, &entries);
+        let (items, totals, period) = super::load_history_limited(&path, 1_001, 2);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].completed_on, 1_004, "plus récents d'abord");
+        assert_eq!(period.count, 4);
+        assert_eq!(period.bytes, 400);
+        assert!(period.truncated);
+        assert_eq!(period.limit, 2);
+        assert_eq!(totals.count, 5);
+        let (items, _, period) = super::load_history(&path, 1_001);
+        assert_eq!(items.len(), 4);
+        assert!(!period.truncated);
     }
 }
