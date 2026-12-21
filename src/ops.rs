@@ -1,6 +1,8 @@
 use crate::config::{normalize_extensions, normalize_tags, sanitize_component};
 use crate::magnet::{ParsedMagnet, normalize_magnet};
-use crate::model::{Availability, FileStatus, Torrent, TorrentFile, TorrentState, now};
+use crate::model::{
+    AD_CODE_NONE, Availability, FileStatus, Torrent, TorrentFile, TorrentState, now,
+};
 use crate::net_guard::{fetch_torrent_url, resolve_public_target};
 use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
@@ -38,7 +40,7 @@ fn build_placeholder_torrent(
         name,
         magnet,
         ad_status: "Envoi à AllDebrid…".to_string(),
-        ad_status_code: -1,
+        ad_status_code: AD_CODE_NONE,
         save_path: save_path.clone(),
         base_dir: save_path.clone(),
         content_path: save_path,
@@ -91,6 +93,38 @@ fn apply_upload_success(t: &mut Torrent, uploaded: &crate::alldebrid::AdUploaded
     t.last_activity = now();
 }
 
+/// Message lisible d'un refus d'envoi de magnet par AllDebrid.
+fn upload_error_message(e: &crate::alldebrid::AdError) -> String {
+    match e.code.as_str() {
+        "MAGNET_TOO_MANY_ACTIVE" => "AllDebrid : trop de magnets actifs (30 maximum)".to_string(),
+        "MAGNET_MUST_BE_PREMIUM" => "AllDebrid : compte premium requis".to_string(),
+        "MAGNET_NO_SERVER" => "AllDebrid : serveur refusé (VPN ?)".to_string(),
+        _ => format!("AllDebrid : {e}"),
+    }
+}
+
+/// Retire une entrée en erreur remplacée par un nouvel ajout du même torrent,
+/// en annulant un éventuel téléchargement encore en cours.
+async fn replace_errored(state: &Arc<AppState>, hash: &str) {
+    if let Some(old) = state.torrents.remove(hash).await {
+        state.downloads.cancel(&old.hash);
+    }
+}
+
+/// Magnet minimal reconstruit à partir de l'info-hash (torrents ajoutés par
+/// fichier .torrent, sans magnet d'origine), pour pouvoir les renvoyer.
+fn magnet_from_hash(hash: &str, name: &str) -> Option<String> {
+    if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let dn: String = url::form_urlencoded::byte_serialize(name.trim().as_bytes()).collect();
+    Some(if dn.is_empty() {
+        format!("magnet:?xt=urn:btih:{hash}")
+    } else {
+        format!("magnet:?xt=urn:btih:{hash}&dn={dn}")
+    })
+}
+
 pub async fn add_magnet(
     state: &Arc<AppState>,
     raw_magnet: &str,
@@ -105,9 +139,7 @@ pub async fn add_magnet(
         if existing.state != TorrentState::Error {
             return Ok(parsed.hash.clone());
         }
-        if let Some(old) = state.torrents.remove(&parsed.hash).await {
-            state.downloads.cancel(&old.hash);
-        }
+        replace_errored(state, &parsed.hash).await;
     }
 
     let token = cfg.alldebrid_token.trim().to_string();
@@ -169,19 +201,12 @@ pub async fn add_magnet(
             Ok(hash)
         }
         Err(e) => {
-            let msg = match e.code.as_str() {
-                "MAGNET_TOO_MANY_ACTIVE" => {
-                    "AllDebrid : trop de magnets actifs (30 maximum)".to_string()
-                }
-                "MAGNET_MUST_BE_PREMIUM" => "AllDebrid : compte premium requis".to_string(),
-                "MAGNET_NO_SERVER" => "AllDebrid : serveur refusé (VPN ?)".to_string(),
-                _ => format!("AllDebrid : {e}"),
-            };
+            let msg = upload_error_message(&e);
             state
                 .torrents
                 .update(&handle, |t| {
                     t.reject(msg.clone());
-                    t.ad_status_code = 5;
+                    t.ad_status_code = AD_CODE_NONE;
                 })
                 .await;
             state.log("ERROR", format!("Échec de l'ajout du torrent : {msg}"));
@@ -198,9 +223,6 @@ pub async fn add_torrent_file(
 ) -> Result<String, String> {
     let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim().to_string();
-    if token.is_empty() {
-        return Err("Clé API AllDebrid non configurée".to_string());
-    }
     let safe_filename = {
         let clean = sanitize_component(filename);
         if clean.is_empty() || clean == "_" {
@@ -211,6 +233,36 @@ pub async fn add_torrent_file(
             clean
         }
     };
+    // Info-hash calculé localement quand le .torrent est lisible : le doublon
+    // est détecté avant l'envoi, sans créer de magnet AllDebrid orphelin.
+    let local_hash = torrent_info::info_hash(&bytes);
+    if let Some(hash) = &local_hash
+        && let Some(existing) = state.torrents.get(hash).await
+        && existing.state != TorrentState::Error
+    {
+        return Ok(hash.clone());
+    }
+    if token.is_empty() {
+        // Comme pour un magnet : l'entrée est créée en erreur pour l'interface
+        // (si le hash est connu), puis relançable une fois la clé configurée.
+        if let Some(hash) = local_hash {
+            replace_errored(state, &hash).await;
+            let parsed = ParsedMagnet {
+                hash: hash.clone(),
+                name: safe_filename
+                    .strip_suffix(".torrent")
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+                tracker: String::new(),
+            };
+            let uid = Uuid::new_v4().to_string();
+            let mut t = build_placeholder_torrent(&uid, &hash, &parsed, None, &opts, &cfg);
+            t.reject("Clé API AllDebrid non configurée");
+            state.torrents.insert(t).await;
+        }
+        state.log("ERROR", "Ajout impossible : clé API AllDebrid manquante");
+        return Err("Clé API AllDebrid non configurée".to_string());
+    }
     let ad = state.alldebrid(token);
     let uploaded = ad
         .upload_torrent_file(&safe_filename, bytes)
@@ -218,12 +270,19 @@ pub async fn add_torrent_file(
         .map_err(|e| format!("AllDebrid : {e}"))?;
     let hash = uploaded.hash.trim().to_lowercase();
     if hash.is_empty() {
+        let _ = ad.magnet_delete(uploaded.id).await;
         return Err("AllDebrid n'a pas retourné de hash pour ce torrent".to_string());
     }
-    if let Some(existing) = state.torrents.get(&hash).await
-        && existing.state != TorrentState::Error
-    {
-        return Ok(hash);
+    if let Some(existing) = state.torrents.get(&hash).await {
+        if existing.state != TorrentState::Error {
+            // Doublon révélé par AllDebrid (hash non calculable localement) :
+            // le magnet en trop est retiré, sauf s'il s'agit du même magnet.
+            if existing.alldebrid_id != Some(uploaded.id) {
+                let _ = ad.magnet_delete(uploaded.id).await;
+            }
+            return Ok(hash);
+        }
+        replace_errored(state, &hash).await;
     }
     let parsed = ParsedMagnet {
         hash: hash.clone(),
@@ -250,6 +309,118 @@ pub async fn add_torrent_file(
         ),
     );
     Ok(hash)
+}
+
+/// Calcul local de l'info-hash BitTorrent v1 (SHA-1 du dictionnaire `info`
+/// bencodé) d'un fichier .torrent.
+mod torrent_info {
+    /// Chaîne bencodée `<longueur>:<octets>` commençant à `i` : (début, longueur).
+    fn string_at(b: &[u8], i: usize) -> Option<(usize, usize)> {
+        let colon = b.get(i..)?.iter().position(|&c| c == b':')?;
+        let digits = &b[i..i + colon];
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let len: usize = std::str::from_utf8(digits).ok()?.parse().ok()?;
+        let start = i + colon + 1;
+        (start.checked_add(len)? <= b.len()).then_some((start, len))
+    }
+
+    /// Fin (exclue) de la valeur bencodée commençant à `i`.
+    fn skip(b: &[u8], i: usize, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        match *b.get(i)? {
+            b'i' => Some(i + b.get(i..)?.iter().position(|&c| c == b'e')? + 1),
+            b'l' | b'd' => {
+                let mut j = i + 1;
+                while *b.get(j)? != b'e' {
+                    j = skip(b, j, depth + 1)?;
+                }
+                Some(j + 1)
+            }
+            b'0'..=b'9' => string_at(b, i).map(|(start, len)| start + len),
+            _ => None,
+        }
+    }
+
+    /// Info-hash hexadécimal (minuscules), ou `None` si le fichier est illisible.
+    pub(super) fn info_hash(b: &[u8]) -> Option<String> {
+        if b.first() != Some(&b'd') {
+            return None;
+        }
+        let mut j = 1;
+        while *b.get(j)? != b'e' {
+            let (key_start, key_len) = string_at(b, j)?;
+            let value_start = key_start + key_len;
+            let value_end = skip(b, value_start, 0)?;
+            if &b[key_start..value_start] == b"info" {
+                if b.get(value_start) != Some(&b'd') {
+                    return None;
+                }
+                let digest = sha1(&b[value_start..value_end]);
+                return Some(digest.iter().map(|x| format!("{x:02x}")).collect());
+            }
+            j = value_end;
+        }
+        None
+    }
+
+    /// SHA-1 (FIPS 180-4), suffisant pour l'identification des torrents.
+    pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks(64) {
+            let mut w = [0u32; 80];
+            for (slot, word) in w.iter_mut().zip(chunk.chunks(4)) {
+                *slot = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(*wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            for (hv, v) in h.iter_mut().zip([a, b, c, d, e]) {
+                *hv = hv.wrapping_add(v);
+            }
+        }
+        let mut out = [0u8; 20];
+        for (dst, v) in out.chunks_mut(4).zip(h) {
+            dst.copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
 }
 
 pub async fn add_any(
@@ -436,7 +607,10 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
     let removed = state.torrents.remove_many(&targets).await;
     let removed_hashes: Vec<String> = removed.iter().map(|t| t.hash.clone()).collect();
     state.downloads.cancel_many(&removed_hashes);
-    let token = state.config.read(|c| c.alldebrid_token.clone()).await;
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
     for t in removed {
         if let Some(id) = t.alldebrid_id
             && !token.is_empty()
@@ -520,9 +694,12 @@ pub async fn set_category(
 
 pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {
     let list = resolve_hashes(state, hashes).await;
-    // La tâche interrompue libère elle-même son créneau en se terminant.
+    // La pause est appliquée d'abord : le planificateur (`can_start` exige
+    // `!paused`) ne peut plus redémarrer le torrent entre l'interruption et la
+    // mise en pause. La tâche interrompue libère elle-même son créneau.
+    let changed = state.torrents.update_many(&list, Torrent::pause).await;
     state.downloads.interrupt_many(&list);
-    if state.torrents.update_many(&list, Torrent::pause).await {
+    if changed {
         state.log("INFO", "Torrent(s) mis en pause");
     }
 }
@@ -534,35 +711,67 @@ pub async fn resume_torrents(state: &Arc<AppState>, hashes: &[String]) {
     }
 }
 
+/// Relance manuelle (bouton « Réessayer ») d'un torrent en erreur.
 pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), String> {
+    retry(state, raw_hash, false).await
+}
+
+/// Relance automatique d'un torrent indisponible (compte dans le plafond d'auto-retry).
+pub async fn auto_retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), String> {
+    retry(state, raw_hash, true).await
+}
+
+async fn retry(state: &Arc<AppState>, raw_hash: &str, auto: bool) -> Result<(), String> {
     let hash = raw_hash.trim().to_lowercase();
+    let not_found = || "Torrent introuvable".to_string();
+    let handle = state.torrents.handle(&hash).await.ok_or_else(not_found)?;
+    // Réservation atomique : l'état Error et l'absence d'autre relance sont
+    // vérifiés sous le verrou du registre (bouton et auto-retry concurrents).
     let t = state
         .torrents
-        .get(&hash)
+        .update_deferred(&handle, |t| t.begin_retry(auto).map(|()| t.clone()))
         .await
-        .ok_or_else(|| "Torrent introuvable".to_string())?;
+        .ok_or_else(not_found)??;
+    let result = run_retry(state, &handle, &t).await;
+    // Un nouvel envoi peut changer le hash : la libération suit l'instance (uid).
+    let current_hash = result.as_deref().unwrap_or(&hash).to_string();
+    if let Some(h) = state.torrents.handle(&current_hash).await
+        && h.uid() == handle.uid()
+    {
+        state.torrents.update_deferred(&h, Torrent::end_retry).await;
+    }
+    result.map(|_| ())
+}
 
-    let handle = TorrentHandle::of(&t);
+/// Relance par escalade : téléchargement local, puis listage des fichiers,
+/// puis relance du magnet chez AllDebrid, puis nouvel envoi du magnet.
+/// Renvoie le hash courant du torrent.
+async fn run_retry(
+    state: &Arc<AppState>,
+    handle: &TorrentHandle,
+    t: &Torrent,
+) -> Result<String, String> {
+    // Liens AllDebrid morts : relancer le téléchargement local réutiliserait
+    // les mêmes liens ; on remonte vers le magnet quand il est connu.
+    let debrid_links_dead =
+        t.failed_on_debrid_links() && (t.alldebrid_id.is_some() || t.magnet.is_some());
 
     // Erreur côté téléchargement local : on relance simplement la file.
-    if t.ad_ready && t.files_fetched {
-        state
-            .torrents
-            .update(&handle, Torrent::retry_download)
-            .await;
+    if t.ad_ready && t.files_fetched && !debrid_links_dead {
+        state.torrents.update(handle, Torrent::retry_download).await;
         state.log(
             "INFO",
             format!("Nouvelle tentative de téléchargement : {}", t.name),
         );
-        return Ok(());
+        return Ok(t.hash.clone());
     }
 
     if t.ad_ready && !t.files_fetched {
         state
             .torrents
-            .update(&handle, Torrent::retry_file_listing)
+            .update(handle, Torrent::retry_file_listing)
             .await;
-        return Ok(());
+        return Ok(t.hash.clone());
     }
 
     let token = state
@@ -572,9 +781,18 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
     if token.is_empty() {
         return Err("Clé API AllDebrid non configurée".to_string());
     }
+    let ad = state.alldebrid(token);
+    if debrid_links_dead {
+        state.log(
+            "WARN",
+            format!(
+                "Liens AllDebrid refusés pour « {} » : relance du magnet",
+                t.name
+            ),
+        );
+    }
 
     if let Some(id) = t.alldebrid_id {
-        let ad = state.alldebrid(token);
         let restart_result = ad.magnet_restart(id).await;
         let restart_ok = match &restart_result {
             Ok(()) => true,
@@ -587,13 +805,13 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
         if restart_ok {
             state
                 .torrents
-                .update(&handle, Torrent::restart_on_debrid)
+                .update(handle, Torrent::restart_on_debrid)
                 .await;
             state.log(
                 "INFO",
                 format!("Relance du magnet sur AllDebrid : {}", t.name),
             );
-            return Ok(());
+            return Ok(t.hash.clone());
         }
         state.log(
             "WARN",
@@ -604,18 +822,60 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
         );
     }
 
-    // Pas d'ID AllDebrid valide : on retire l'entrée et on ré-ajoute le magnet.
-    let Some(magnet) = t.magnet.clone() else {
+    // Pas d'ID AllDebrid valide : nouvel envoi du magnet (reconstruit depuis
+    // l'info-hash pour un torrent ajouté par fichier .torrent).
+    let Some(magnet) = t
+        .magnet
+        .clone()
+        .or_else(|| magnet_from_hash(&t.hash, &t.name))
+    else {
         return Err("Impossible de relancer : lien magnet absent".to_string());
     };
-    let opts = AddOptions {
-        category: t.category.clone(),
-        tags: t.tags.clone(),
-        save_path: t.save_path.clone(),
-        paused: Some(t.paused),
-    };
-    state.torrents.remove(&hash).await;
-    add_magnet(state, &magnet, opts).await.map(|_| ())
+    reupload(state, handle, &ad, &magnet).await
+}
+
+/// Nouvel envoi du magnet en mettant à jour l'entrée existante : la date
+/// d'ajout, le compteur de relances et la disponibilité sont conservés. En cas
+/// d'échec (même transitoire, ex. trop de magnets actifs), le torrent reste en
+/// erreur avec sa disponibilité : un torrent indisponible reste éligible à
+/// l'auto-retry.
+async fn reupload(
+    state: &Arc<AppState>,
+    handle: &TorrentHandle,
+    ad: &crate::alldebrid::AllDebrid,
+    magnet: &str,
+) -> Result<String, String> {
+    match ad.upload_magnet(magnet).await {
+        Ok(uploaded) => {
+            let applied = state
+                .torrents
+                .update(handle, |t| {
+                    t.restart_on_debrid();
+                    apply_upload_success(t, &uploaded);
+                    (t.hash.clone(), t.name.clone())
+                })
+                .await;
+            let Some((hash, name)) = applied else {
+                // Supprimé pendant l'envoi : on retire le magnet orphelin.
+                let _ = ad.magnet_delete(uploaded.id).await;
+                return Err("Torrent introuvable".to_string());
+            };
+            state.log(
+                "INFO",
+                format!("Torrent renvoyé à AllDebrid : {name} (id {})", uploaded.id),
+            );
+            Ok(hash)
+        }
+        Err(e) => {
+            let msg = upload_error_message(&e);
+            state
+                .torrents
+                .update(handle, |t| t.error = Some(msg.clone()))
+                .await;
+            state.log("ERROR", format!("Nouvel envoi impossible : {msg}"));
+            Err(msg)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -744,7 +1004,8 @@ mod ops_more_tests {
         let t = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
         assert_eq!(t.state, TorrentState::Error);
         assert_eq!(t.availability, Availability::Error);
-        assert_eq!(t.ad_status_code, 5);
+        // Raison interne : pas de code AllDebrid (5 serait « erreur d'upload » AllDebrid).
+        assert_eq!(t.ad_status_code, AD_CODE_NONE);
 
         // Nouvelle tentative après suppression de l'erreur : l'entrée en erreur est remplacée.
         mock.with_inner(|s| s.upload_error = None);
@@ -783,12 +1044,21 @@ mod ops_more_tests {
         assert_eq!(t.availability, Availability::Available);
         assert_eq!(t.state, TorrentState::Fetching);
 
-        // Doublon : renvoie le hash existant sans créer une seconde entrée.
+        // Doublon (hash non calculable localement) : renvoie le hash existant
+        // sans créer une seconde entrée, et retire le magnet AllDebrid en trop.
+        let first_id = t.alldebrid_id.unwrap();
         let again = add_torrent_file(&app.state, "fake.torrent", b"abc".to_vec(), o.clone())
             .await
             .unwrap();
         assert_eq!(again, hash);
         assert_eq!(app.state.torrents.list().await.len(), 1);
+        let deleted = mock.with_inner(|s| s.deleted_ids.clone());
+        assert_eq!(deleted.len(), 1);
+        assert_ne!(deleted[0], first_id);
+        assert_eq!(
+            app.state.torrents.get(&hash).await.unwrap().alldebrid_id,
+            Some(first_id)
+        );
 
         mock.with_inner(|s| {
             s.file_upload_error = Some(("MAGNET_INVALID_FILE".into(), "bad torrent".into()));
@@ -1205,32 +1475,45 @@ mod ops_more_tests {
 
         assert!(retry_torrent(&app.state, "unknown").await.is_err());
 
+        // Ni magnet ni info-hash exploitable : relance impossible.
+        let mut t = Torrent::default();
+        t.uid = "u0".into();
+        t.hash = "not-an-infohash".into();
+        t.name = "no-ad".into();
+        t.state = TorrentState::Error;
+        insert_torrent(&app, t).await;
+        let err = retry_torrent(&app.state, "not-an-infohash")
+            .await
+            .unwrap_err();
+        assert!(err.contains("lien magnet absent"));
+        // La relance est libérée même en cas d'échec.
+        assert!(
+            !app.state
+                .torrents
+                .get("not-an-infohash")
+                .await
+                .unwrap()
+                .retrying
+        );
+
+        // Sans ID mais avec magnet : nouvel envoi sur l'entrée existante.
         let mut t = Torrent::default();
         t.uid = "u".into();
         t.hash = "c".repeat(40);
         t.name = "no-ad".into();
         t.state = TorrentState::Error;
+        t.magnet = Some(format!(
+            "magnet:?xt=urn:btih:{}&dn=reupload",
+            "c".repeat(40)
+        ));
         insert_torrent(&app, t).await;
-        let err = retry_torrent(&app.state, &"c".repeat(40))
-            .await
-            .unwrap_err();
-        assert!(err.contains("lien magnet absent"));
-
-        // Sans ID mais avec magnet : ré-ajout complet.
-        app.state
-            .torrents
-            .edit(&"c".repeat(40), |t| {
-                t.magnet = Some(format!(
-                    "magnet:?xt=urn:btih:{}&dn=reupload",
-                    "c".repeat(40)
-                ));
-            })
-            .await;
         retry_torrent(&app.state, &"c".repeat(40)).await.unwrap();
         let t = app.state.torrents.get(&"c".repeat(40)).await.unwrap();
         assert!(t.alldebrid_id.is_some());
         assert!(t.ad_ready);
         assert_eq!(t.name, "reupload");
+        assert_eq!(t.uid, "u");
+        assert!(!t.retrying);
 
         // Jeton manquant.
         crate::test_support::clear_ad_token(&app.state).await;
@@ -1246,6 +1529,306 @@ mod ops_more_tests {
             .await
             .unwrap_err();
         assert!(err.contains("Clé API AllDebrid non configurée"));
+    }
+
+    fn errored_unavailable(hash: &str, name: &str) -> Torrent {
+        let mut t = Torrent::default();
+        t.uid = format!("uid-{name}");
+        t.hash = hash.to_string();
+        t.name = name.to_string();
+        t.magnet = Some(format!("magnet:?xt=urn:btih:{hash}&dn={name}"));
+        t.alldebrid_id = Some(424_242);
+        t.state = TorrentState::Error;
+        t.availability = Availability::Unavailable;
+        t.error = Some("Torrent introuvable".into());
+        t.added_on = 1234;
+        t.retry_count = 3;
+        t
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reupload_updates_existing_entry_and_keeps_unavailable_on_failure() {
+        // Audit M1 : un échec transitoire du nouvel envoi donnait availability=Error
+        // (plus d'auto-retry) et remettait retry_count / added_on à zéro.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "1".repeat(40);
+        insert_torrent(&app, errored_unavailable(&hash, "expired")).await;
+        mock.with_inner(|s| {
+            s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "Too many".into()));
+        });
+
+        let err = retry_torrent(&app.state, &hash).await.unwrap_err();
+        assert!(err.contains("trop de magnets actifs"));
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Unavailable);
+        assert_eq!((t.retry_count, t.added_on), (3, 1234));
+        assert_eq!(t.uid, "uid-expired");
+        assert!(!t.retrying);
+
+        // Succès : même entrée, compteur incrémenté, date d'ajout conservée.
+        mock.with_inner(|s| s.upload_error = None);
+        retry_torrent(&app.state, &hash).await.unwrap();
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(t.uid, "uid-expired");
+        assert_eq!((t.retry_count, t.added_on), (4, 1234));
+        assert_ne!(t.alldebrid_id, Some(424_242));
+        assert!(t.ad_ready);
+        assert!(!t.files_fetched);
+        assert_ne!(t.state, TorrentState::Error);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn torrent_file_entry_is_reuploaded_from_its_infohash() {
+        // Audit M2 : un torrent ajouté par .torrent (sans magnet) n'était pas relançable.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "2".repeat(40);
+        let mut t = errored_unavailable(&hash, "from-file");
+        t.magnet = None;
+        insert_torrent(&app, t).await;
+
+        retry_torrent(&app.state, &hash).await.unwrap();
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert!(t.ad_ready);
+        assert_eq!(t.name, "from-file");
+        assert_eq!(mock.with_inner(|s| s.upload_count), 1);
+        assert_eq!(
+            magnet_from_hash(&hash, "a b").as_deref(),
+            Some(format!("magnet:?xt=urn:btih:{hash}&dn=a+b").as_str())
+        );
+        assert!(magnet_from_hash("zz", "x").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_refuses_non_error_and_concurrent_retries() {
+        // Audit M5 : relance d'un torrent terminé / en cours, relances concurrentes.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "3".repeat(40);
+        let mut t = Torrent::default();
+        t.uid = "u3".into();
+        t.hash = hash.clone();
+        t.state = TorrentState::Completed;
+        t.ad_ready = true;
+        t.files_fetched = true;
+        t.files = vec![file("a.mkv", 10, true)];
+        t.files[0].status = FileStatus::Done;
+        insert_torrent(&app, t).await;
+
+        let err = retry_torrent(&app.state, &hash).await.unwrap_err();
+        assert!(err.contains("en erreur"));
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Completed);
+        assert_eq!(t.files[0].status, FileStatus::Done);
+
+        for state in [TorrentState::Downloading, TorrentState::Fetching] {
+            app.state.torrents.edit(&hash, |t| t.state = state).await;
+            assert!(retry_torrent(&app.state, &hash).await.is_err());
+            assert_eq!(app.state.torrents.get(&hash).await.unwrap().state, state);
+        }
+
+        // Relance déjà en cours (ex. bouton pendant un auto-retry).
+        app.state
+            .torrents
+            .edit(&hash, |t| {
+                t.state = TorrentState::Error;
+                t.retrying = true;
+            })
+            .await;
+        let err = retry_torrent(&app.state, &hash).await.unwrap_err();
+        assert!(err.contains("déjà en cours"));
+        assert_eq!(
+            app.state.torrents.get(&hash).await.unwrap().state,
+            TorrentState::Error
+        );
+
+        // Deux relances simultanées : une seule relance le magnet.
+        let hash2 = "4".repeat(40);
+        mock.with_inner(|s| {
+            s.insert_magnet(900, &hash2, "concurrent", 15, vec![]);
+        });
+        let mut t = errored_unavailable(&hash2, "concurrent");
+        t.alldebrid_id = Some(900);
+        insert_torrent(&app, t).await;
+        let (a, b) = tokio::join!(
+            retry_torrent(&app.state, &hash2),
+            auto_retry_torrent(&app.state, &hash2)
+        );
+        assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1);
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![900]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_debrid_links_escalate_to_magnet_restart() {
+        // Audit H2 : une erreur de liens AllDebrid morts relançait le
+        // téléchargement local avec les mêmes liens.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "5".repeat(40);
+        mock.with_inner(|s| {
+            s.insert_magnet(901, &hash, "dead-links", 4, vec![]);
+        });
+        let mut t = Torrent::default();
+        t.uid = "u5".into();
+        t.hash = hash.clone();
+        t.name = "dead-links".into();
+        t.alldebrid_id = Some(901);
+        t.ad_ready = true;
+        t.files_fetched = true;
+        t.files = vec![file("a.mkv", 10, true)];
+        t.state = TorrentState::Error;
+        t.availability = Availability::Available;
+        t.error = Some("Déverrouillage impossible pour a.mkv : lien mort (LINK_DOWN)".into());
+        insert_torrent(&app, t).await;
+
+        retry_torrent(&app.state, &hash).await.unwrap();
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![901]);
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert!(!t.ad_ready);
+        assert!(!t.files_fetched);
+    }
+
+    /// Fichier .torrent minimal valide (bencode) dont l'info-hash est calculable.
+    fn bencoded_torrent(name: &str) -> Vec<u8> {
+        format!(
+            "d8:announce14:http://tracker4:infod6:lengthi10e4:name{}:{}12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee",
+            name.len(),
+            name
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn sha1_and_info_hash_match_reference_values() {
+        let hex = |d: [u8; 20]| d.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(
+            hex(torrent_info::sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(torrent_info::sha1(b"")),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+        let long = vec![b'a'; 1000];
+        assert_eq!(
+            hex(torrent_info::sha1(&long)),
+            "291e9a6c66994949b57ba5e650361e98fc36b1ba"
+        );
+        let bytes = bencoded_torrent("movie");
+        let start = bytes.windows(5).position(|w| w == b"infod").unwrap() + 4;
+        let expected = hex(torrent_info::sha1(&bytes[start..bytes.len() - 1]));
+        assert_eq!(torrent_info::info_hash(&bytes), Some(expected));
+        assert_eq!(torrent_info::info_hash(b"abc"), None);
+        assert_eq!(torrent_info::info_hash(b"d4:infoi1ee"), None);
+        assert_eq!(torrent_info::info_hash(b"d4:info"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_torrent_file_detects_duplicates_before_upload() {
+        // Audit M7 : l'upload précédait la détection du doublon (magnet orphelin).
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let bytes = bencoded_torrent("dup");
+        let hash = torrent_info::info_hash(&bytes).unwrap();
+        let mut t = Torrent::default();
+        t.uid = "u-dup".into();
+        t.hash = hash.clone();
+        t.state = TorrentState::Downloading;
+        insert_torrent(&app, t).await;
+
+        let got = add_torrent_file(&app.state, "dup.torrent", bytes.clone(), opts())
+            .await
+            .unwrap();
+        assert_eq!(got, hash);
+        assert_eq!(mock.with_inner(|s| s.file_upload_count), 0);
+        assert_eq!(app.state.torrents.get(&hash).await.unwrap().uid, "u-dup");
+
+        // Doublon en erreur : remplacé, avec annulation d'un éventuel téléchargement.
+        // Le mock renvoie toujours le même hash pour un .torrent : on aligne.
+        let mock_hash = "abcd".repeat(10);
+        let mut errored = Torrent::default();
+        errored.uid = "u-err".into();
+        errored.hash = mock_hash.clone();
+        errored.state = TorrentState::Error;
+        insert_torrent(&app, errored).await;
+        app.state
+            .downloads
+            .reserve(&mock_hash, 1)
+            .unwrap()
+            .start(|cancel| async move {
+                cancel.cancelled().await;
+            });
+        add_torrent_file(&app.state, "other.torrent", b"abc".to_vec(), opts())
+            .await
+            .unwrap();
+        let t = app.state.torrents.get(&mock_hash).await.unwrap();
+        assert_ne!(t.uid, "u-err");
+        assert_ne!(t.state, TorrentState::Error);
+        for _ in 0..200 {
+            if !app.state.downloads.is_running(&mock_hash) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!app.state.downloads.is_running(&mock_hash));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_torrent_file_without_token_creates_error_entry() {
+        // Audit (bas) : aligné sur le magnet, une entrée en erreur est créée.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        crate::test_support::clear_ad_token(&app.state).await;
+        let bytes = bencoded_torrent("notoken");
+        let hash = torrent_info::info_hash(&bytes).unwrap();
+        let err = add_torrent_file(&app.state, "notoken.torrent", bytes, opts())
+            .await
+            .unwrap_err();
+        assert!(err.contains("Clé API AllDebrid non configurée"));
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Error);
+        assert_eq!(t.name, "notoken");
+        assert_eq!(mock.with_inner(|s| s.file_upload_count), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pause_is_applied_before_interrupting_the_download() {
+        // Audit M4 : interrompre avant de mettre en pause laissait le planificateur
+        // redémarrer le torrent entre les deux. La tâche observe l'état au moment
+        // de son annulation : il doit déjà être en pause.
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let hash = "6".repeat(40);
+        let mut t = Torrent::default();
+        t.uid = "u6".into();
+        t.hash = hash.clone();
+        t.state = TorrentState::Downloading;
+        t.ad_ready = true;
+        t.files_fetched = true;
+        insert_torrent(&app, t).await;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (state2, hash2, seen2) = (app.state.clone(), hash.clone(), seen.clone());
+        app.state
+            .downloads
+            .reserve(&hash, 1)
+            .unwrap()
+            .start(|cancel| async move {
+                cancel.cancelled().await;
+                let t = state2.torrents.get(&hash2).await.unwrap();
+                *seen2.lock().unwrap() = Some((t.state, t.paused));
+            });
+        pause_torrents(&app.state, std::slice::from_ref(&hash)).await;
+        for _ in 0..200 {
+            if seen.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*seen.lock().unwrap(), Some((TorrentState::Paused, true)));
     }
 }
 

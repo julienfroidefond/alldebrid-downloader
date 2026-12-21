@@ -97,6 +97,8 @@ pub struct MockInner {
     pub unlock_error: Option<(String, String)>,
     pub unlock_calls: u32,
     pub status_all_returns_empty: bool,
+    /// Avec un `id`, renvoie `magnets` sous forme d'objet unique (doc AllDebrid v4.1).
+    pub status_single_as_object: bool,
     pub delayed_links: HashMap<u64, String>,
     pub download_requests: Vec<(String, Option<String>)>,
     pub file_upload_bodies: Vec<Vec<u8>>,
@@ -125,6 +127,7 @@ impl MockInner {
             unlock_error: None,
             unlock_calls: 0,
             status_all_returns_empty: false,
+            status_single_as_object: false,
             delayed_links: HashMap::new(),
             download_requests: Vec::new(),
             file_upload_bodies: Vec::new(),
@@ -492,6 +495,7 @@ async fn status_handler(State(inner): State<Arc<Mutex<MockInner>>>, body: Bytes)
     if let Some((code, msg)) = guard.status_error.clone() {
         return err(&code, &msg);
     }
+    let single_request = ids.len() == 1;
     let all_ids: Vec<u64> = if ids.is_empty() {
         if guard.status_all_returns_empty {
             return ok(json!({"magnets": []}));
@@ -540,6 +544,11 @@ async fn status_handler(State(inner): State<Arc<Mutex<MockInner>>>, body: Bytes)
             "uploadDate": 1700000000,
             "completionDate": 0
         }));
+    }
+    if single_request && guard.status_single_as_object {
+        // Identifiant inconnu : `null` (le vrai service renvoie une erreur
+        // MAGNET_INVALID_ID) ; suffit à tester le parsing tolérant.
+        return ok(json!({"magnets": out.pop().unwrap_or(Value::Null)}));
     }
     ok(json!({"magnets": out}))
 }
