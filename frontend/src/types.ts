@@ -57,6 +57,12 @@ export type Torrent = {
   files_total?: number;
   retry_count?: number;
   next_retry_at?: number | null;
+  /** Relances automatiques consécutives déjà tentées. */
+  auto_retries?: number;
+  /** Plafond de relances automatiques atteint : plus aucune relance programmée. */
+  auto_retry_exhausted?: boolean;
+  /** Échec définitif signalé à Sonarr/Radarr : torrent retiré de l’API qBittorrent. */
+  reported_to_arr?: boolean;
   files?: TorrentFile[];
 };
 
@@ -114,6 +120,10 @@ export type Settings = {
   add_paused_default: boolean;
   auto_retry_unavailable: boolean;
   auto_retry_interval_secs: number;
+  /** Retire de l’API qBittorrent les torrents en échec définitif pour que Sonarr/Radarr relancent une recherche. */
+  report_failures_to_arr: boolean;
+  /** Relances automatiques infructueuses avant signalement (1 à 10). */
+  report_failure_after: number;
   data_dir: string;
   version: string;
   alldebrid_user: AdUser | null;

@@ -54,6 +54,11 @@ export function Row({
           <div className="row-title">
             <span className="row-name">{t.name || t.hash}</span>
             {t.category && <span className="tag">{t.category}</span>}
+            {t.reported_to_arr && (
+              <span className="tag tag-arr" title="Retiré de l’API qBittorrent : Sonarr/Radarr le marquent en échec et lancent une nouvelle recherche. Réessayer le fait réapparaître.">
+                Signalé en échec aux *arr
+              </span>
+            )}
           </div>
           <div className="row-meta">
             <RowMeta t={t} phase={phase} size={size} autoRetry={autoRetry} />
@@ -140,15 +145,23 @@ function RowMeta({ t, phase, size, autoRetry }: { t: Torrent; phase: Phase; size
   if (phase === "problem") {
     const unavailable = t.availability === "unavailable";
     const next = t.next_retry_at != null ? t.next_retry_at - Date.now() / 1000 : null;
-    // Échéance affichée seulement si le serveur l’a réellement programmée.
-    const retry =
-      next == null ? "relance automatique activée" : next > 0 ? `nouvelle tentative dans ${fmtDuration(next)}` : "nouvelle tentative en cours";
+    // Échéance affichée seulement si le serveur l’a réellement programmée ;
+    // un torrent signalé aux *arr ou au plafond de relances n’est plus relancé.
+    const retry = t.reported_to_arr
+      ? "signalé en échec à Sonarr/Radarr"
+      : t.auto_retry_exhausted
+        ? "relances automatiques épuisées"
+        : next == null
+          ? "relance automatique activée"
+          : next > 0
+            ? `nouvelle tentative dans ${fmtDuration(next)}`
+            : "nouvelle tentative en cours";
     return (
       <span className="meta-problem">
         {unavailable
           ? `Introuvable chez AllDebrid${t.error ? ` : ${t.error}` : " (aucune source)"}`
           : t.error || "Erreur inconnue"}
-        {unavailable && autoRetry > 0 && <span className="muted"> · {retry}</span>}
+        {unavailable && (autoRetry > 0 || t.reported_to_arr) && <span className="muted"> · {retry}</span>}
       </span>
     );
   }

@@ -16,6 +16,8 @@ type Form = {
   add_paused_default: boolean;
   auto_retry_unavailable: boolean;
   auto_retry_interval_secs: number;
+  report_failures_to_arr: boolean;
+  report_failure_after: number;
   web_username: string;
 };
 
@@ -30,6 +32,8 @@ const fromSettings = (s: Settings): Form => ({
   add_paused_default: s.add_paused_default,
   auto_retry_unavailable: s.auto_retry_unavailable,
   auto_retry_interval_secs: s.auto_retry_interval_secs,
+  report_failures_to_arr: s.report_failures_to_arr,
+  report_failure_after: s.report_failure_after,
   web_username: s.web_username,
 });
 
@@ -211,6 +215,25 @@ export function SettingsView({
                   ))}
                   {!RETRY_STEPS.includes(form.auto_retry_interval_secs) && <span className="choice is-on">{fmtDuration(form.auto_retry_interval_secs)}</span>}
                 </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <Switch
+            checked={form.report_failures_to_arr}
+            onChange={(v) => set("report_failures_to_arr", v)}
+            label="Signaler l’échec à Sonarr/Radarr"
+            hint={
+              form.auto_retry_unavailable
+                ? "Un torrent toujours introuvable après les relances est retiré de leur vue : Sonarr/Radarr marqueront le téléchargement en échec et lanceront une nouvelle recherche. Il reste visible ici ; « Réessayer » le fait réapparaître."
+                : "Un torrent introuvable est aussitôt retiré de leur vue : Sonarr/Radarr marqueront le téléchargement en échec et lanceront une nouvelle recherche. Il reste visible ici ; « Réessayer » le fait réapparaître."
+            }
+          />
+          <AnimatePresence initial={false}>
+            {form.report_failures_to_arr && form.auto_retry_unavailable && (
+              <motion.div className="retry-every" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }}>
+                <Tuning label="Relances avant signalement" hint="Relances automatiques infructueuses avant de déclarer l’échec ; elles cessent ensuite.">
+                  <Stepper label="Relances avant signalement" min={1} max={10} value={form.report_failure_after} onChange={(v) => set("report_failure_after", v)} />
+                </Tuning>
               </motion.div>
             )}
           </AnimatePresence>

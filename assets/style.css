@@ -1266,6 +1266,10 @@ input.choice-input {
 .meta-problem {
   color: #ffb0b0;
 }
+.tag-arr {
+  background: var(--problem-soft);
+  color: var(--problem);
+}
 .row-side {
   display: flex;
   align-items: center;
