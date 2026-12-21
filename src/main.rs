@@ -8,6 +8,7 @@ mod auth;
 mod config;
 mod config_store;
 mod downloader;
+mod downloads;
 mod extract;
 mod files_plan;
 mod magnet;

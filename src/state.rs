@@ -2,33 +2,26 @@ use crate::ad_account::AdAccount;
 use crate::alldebrid::AllDebrid;
 use crate::config::Config;
 use crate::config_store::ConfigStore;
+use crate::downloads::Downloads;
 use crate::model::now;
 use crate::sessions::Sessions;
 use crate::stats::{SampleCounts, StatsHistory};
 use crate::torrent_store::TorrentStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LogEntry {
     pub ts: i64,
     pub level: String,
     pub message: String,
-}
-
-#[derive(Clone)]
-pub struct DownloadControl {
-    pub id: Uuid,
-    pub cancel: CancellationToken,
 }
 
 fn sanitize_log_message(message: &str) -> String {
@@ -64,7 +57,8 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Échantillons statistiques et historique des téléchargements terminés.
     pub stats: StatsHistory,
-    pub controls: Mutex<HashMap<String, DownloadControl>>,
+    /// Registre des téléchargements en cours (créneaux de téléchargement).
+    pub downloads: Downloads,
     /// Compte AllDebrid : utilisateur, PIN en attente, déduplication des erreurs.
     pub ad_account: AdAccount,
     /// Réveil de `manager_loop` ; partagé avec le registre des torrents.
@@ -117,7 +111,7 @@ impl AppState {
             logs: Mutex::new(VecDeque::from(persisted_logs)),
             sessions,
             stats,
-            controls: Mutex::new(HashMap::new()),
+            downloads: Downloads::new(notify.clone()),
             ad_account: AdAccount::default(),
             notify,
             started_at: now(),

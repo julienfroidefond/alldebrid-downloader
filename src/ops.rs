@@ -106,10 +106,7 @@ pub async fn add_magnet(
             return Ok(parsed.hash.clone());
         }
         if let Some(old) = state.torrents.remove(&parsed.hash).await {
-            let mut controls = state.controls.lock().unwrap();
-            if let Some(c) = controls.remove(&old.hash) {
-                c.cancel.cancel();
-            }
+            state.downloads.cancel(&old.hash);
         }
     }
 
@@ -437,14 +434,10 @@ async fn delete_torrent_files(t: &Torrent) {
 pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_files: bool) {
     let targets = resolve_hashes(state, hashes).await;
     let removed = state.torrents.remove_many(&targets).await;
+    let removed_hashes: Vec<String> = removed.iter().map(|t| t.hash.clone()).collect();
+    state.downloads.cancel_many(&removed_hashes);
     let token = state.config.read(|c| c.alldebrid_token.clone()).await;
     for t in removed {
-        {
-            let mut controls = state.controls.lock().unwrap();
-            if let Some(c) = controls.remove(&t.hash) {
-                c.cancel.cancel();
-            }
-        }
         if let Some(id) = t.alldebrid_id
             && !token.is_empty()
         {
@@ -503,14 +496,8 @@ pub async fn set_category(state: &Arc<AppState>, hashes: &[String], category: &s
 
 pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {
     let list = resolve_hashes(state, hashes).await;
-    {
-        let controls = state.controls.lock().unwrap();
-        for hash in &list {
-            if let Some(c) = controls.get(hash) {
-                c.cancel.cancel();
-            }
-        }
-    }
+    // La tâche interrompue libère elle-même son créneau en se terminant.
+    state.downloads.interrupt_many(&list);
     if state.torrents.update_many(&list, Torrent::pause).await {
         state.log("INFO", "Torrent(s) mis en pause");
     }
@@ -611,11 +598,9 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
 mod ops_more_tests {
     use super::*;
     use crate::model::Torrent;
-    use crate::state::DownloadControl;
     use crate::test_support::{MockAd, TestApp};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     fn opts() -> AddOptions {
         AddOptions::default()
@@ -931,14 +916,17 @@ mod ops_more_tests {
     async fn pause_and_resume_update_states_and_cancel_downloads() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
+        // Téléchargement factice qui attend son annulation.
         let token = CancellationToken::new();
-        app.state.controls.lock().unwrap().insert(
-            "d".repeat(40),
-            DownloadControl {
-                id: Uuid::new_v4(),
-                cancel: token.clone(),
-            },
-        );
+        let observed = token.clone();
+        app.state
+            .downloads
+            .reserve(&"d".repeat(40), 1)
+            .unwrap()
+            .start(|cancel| async move {
+                cancel.cancelled().await;
+                observed.cancel();
+            });
 
         let mut downloading = Torrent::default();
         downloading.uid = "1".into();
@@ -979,7 +967,15 @@ mod ops_more_tests {
             ],
         )
         .await;
+        // La pause annule la tâche, qui libère ensuite son créneau.
+        for _ in 0..200 {
+            if token.is_cancelled() && !app.state.downloads.is_running(&"d".repeat(40)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(token.is_cancelled());
+        assert!(!app.state.downloads.is_running(&"d".repeat(40)));
         let d = app.state.torrents.get(&"d".repeat(40)).await.unwrap();
         assert_eq!(d.state, TorrentState::Paused);
         assert!(d.paused);

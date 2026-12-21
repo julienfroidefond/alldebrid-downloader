@@ -1,15 +1,14 @@
 use crate::alldebrid::{AdMagnetStatus, magnet_error_message};
 use crate::downloader::spawn_download;
+use crate::downloads::Refused;
 use crate::files_plan::{apply_file_selection, flatten_ad_files, plan_paths};
 use crate::model::{Availability, Torrent, TorrentState, now};
 use crate::ops::retry_torrent;
-use crate::state::{AppState, DownloadControl};
+use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
     let token = state
@@ -373,12 +372,13 @@ async fn schedule(state: &Arc<AppState>) {
     candidates.sort_by_key(|c| c.0);
 
     for (_, h, name) in candidates {
-        if state.controls.lock().unwrap().len() >= max {
-            break;
-        }
-        if state.controls.lock().unwrap().contains_key(h.hash()) {
-            continue;
-        }
+        // Le créneau est réservé avant la transition : s'il est lâché (transition
+        // refusée), il est libéré automatiquement.
+        let slot = match state.downloads.reserve(h.hash(), max) {
+            Ok(slot) => slot,
+            Err(Refused::Full) => break,
+            Err(Refused::AlreadyRunning) => continue,
+        };
         let started = state
             .torrents
             .update_deferred(&h, Torrent::start_downloading)
@@ -387,16 +387,7 @@ async fn schedule(state: &Arc<AppState>) {
         if !started {
             continue;
         }
-        let cancel = CancellationToken::new();
-        let control_id = Uuid::new_v4();
-        state.controls.lock().unwrap().insert(
-            h.hash().to_string(),
-            DownloadControl {
-                id: control_id,
-                cancel: cancel.clone(),
-            },
-        );
-        spawn_download(state.clone(), h, token.clone(), control_id, cancel);
+        spawn_download(state.clone(), slot, h, token.clone());
         state.log("INFO", format!("Démarrage du téléchargement : {name}"));
     }
 }
@@ -857,14 +848,8 @@ mod tests {
         insert(&app, not_ready).await;
 
         schedule(&app.state).await;
-        assert_eq!(app.state.controls.lock().unwrap().len(), 1);
-        assert!(
-            app.state
-                .controls
-                .lock()
-                .unwrap()
-                .contains_key(&"a".repeat(40))
-        );
+        assert_eq!(app.state.downloads.running(), 1);
+        assert!(app.state.downloads.is_running(&"a".repeat(40)));
         // The small mock file can complete before this assertion runs on a
         // fast CI worker. Both states prove that the oldest queued torrent
         // was selected and started; the completion path is checked below.
@@ -889,8 +874,7 @@ mod tests {
         let mut first_done = false;
         for _ in 0..300 {
             let st = app.state.torrents.get(&"a".repeat(40)).await.unwrap();
-            if st.state == TorrentState::Completed && app.state.controls.lock().unwrap().is_empty()
-            {
+            if st.state == TorrentState::Completed && app.state.downloads.running() == 0 {
                 first_done = true;
                 break;
             }
@@ -909,8 +893,7 @@ mod tests {
         let mut second_done = false;
         for _ in 0..300 {
             let st = app.state.torrents.get(&"b".repeat(40)).await.unwrap();
-            if st.state == TorrentState::Completed && app.state.controls.lock().unwrap().is_empty()
-            {
+            if st.state == TorrentState::Completed && app.state.downloads.running() == 0 {
                 second_done = true;
                 break;
             }
@@ -938,7 +921,7 @@ mod tests {
         t.files_fetched = true;
         insert(&app, t).await;
         schedule(&app.state).await;
-        assert!(app.state.controls.lock().unwrap().is_empty());
+        assert!(app.state.downloads.running() == 0);
         assert_eq!(
             app.state.torrents.get(&"e".repeat(40)).await.unwrap().state,
             TorrentState::Queued
