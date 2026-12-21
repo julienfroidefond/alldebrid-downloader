@@ -272,6 +272,9 @@ async fn main() {
             env!("CARGO_PKG_VERSION")
         ))
         .connect_timeout(Duration::from_secs(20))
+        // Délai d'inactivité par lecture (pas une durée totale) : une
+        // connexion figée vers AllDebrid ne bloque plus un créneau à vie.
+        .read_timeout(Duration::from_secs(60))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
     {

@@ -133,6 +133,8 @@ pub async fn add_magnet(
     let (magnet, parsed) =
         normalize_magnet(raw_magnet).ok_or_else(|| "Lien magnet invalide".to_string())?;
     let cfg = state.config.get().await;
+    // Confinement des écritures : dossier explicite hors racines autorisées refusé.
+    cfg.checked_save_path(&opts.category, &opts.save_path)?;
 
     // Doublon : on renvoie le hash existant sauf si l'ancien est en erreur.
     if let Some(existing) = state.torrents.get(&parsed.hash).await {
@@ -223,6 +225,7 @@ pub async fn add_torrent_file(
 ) -> Result<String, String> {
     let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim().to_string();
+    cfg.checked_save_path(&opts.category, &opts.save_path)?;
     let safe_filename = {
         let clean = sanitize_component(filename);
         if clean.is_empty() || clean == "_" {
@@ -490,7 +493,7 @@ pub async fn add_direct(
         .to_string();
     let cfg = state.config.get().await;
     let category = opts.category.trim().to_string();
-    let save_path = cfg.resolve_save_path(&category, &opts.save_path);
+    let save_path = cfg.checked_save_path(&category, &opts.save_path)?;
     let clean_name = sanitize_component(filename.trim());
     let name = if clean_name == "_" {
         "download".to_string()
@@ -566,6 +569,11 @@ pub async fn add_direct(
     Ok(hash)
 }
 
+/// Supprime du disque les fichiers d'un torrent : uniquement les fichiers
+/// listés (et leurs `.part`), les dossiers de staging d'extraction propres au
+/// torrent, puis les dossiers devenus vides en remontant jusqu'au
+/// `save_path` (exclu). Un dossier partagé avec d'autres torrents (ou
+/// contenant des fichiers étrangers) n'est jamais supprimé.
 async fn delete_torrent_files(t: &Torrent) {
     if t.save_path.trim().is_empty() {
         return;
@@ -576,6 +584,9 @@ async fn delete_torrent_files(t: &Torrent) {
     } else {
         &t.base_dir
     }));
+    // Sécurité : ne supprimer que sous le dossier de destination du torrent.
+    let inside = |p: &std::path::Path| p != save && p.starts_with(&save);
+    let mut dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     for f in &t.files {
         if f.rel_path.is_empty() {
             continue;
@@ -584,29 +595,69 @@ async fn delete_torrent_files(t: &Torrent) {
             continue;
         };
         let p = crate::config::clean_path(&joined);
-        // Sécurité : ne supprimer que sous le dossier de destination du torrent.
-        if p == save || !p.starts_with(&save) {
+        if !inside(&p) {
             continue;
         }
         let _ = tokio::fs::remove_file(&p).await;
-        let part = PathBuf::from(format!("{}.part", p.to_string_lossy()));
-        let _ = tokio::fs::remove_file(part).await;
+        let _ = tokio::fs::remove_file(crate::downloader::part_path(&p, &t.uid)).await;
+        let _ = tokio::fs::remove_file(crate::downloader::legacy_part_path(&p)).await;
+        if let Some(parent) = p.parent() {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+    if inside(&base) {
+        dirs.insert(base.clone());
+    }
+    if base.starts_with(&save) {
+        crate::extract::remove_stale_staging(&base, &t.uid).await;
     }
     let content = crate::config::clean_path(&PathBuf::from(&t.content_path));
-    if content != save && content.starts_with(&save) {
-        if content.is_dir() {
-            let _ = tokio::fs::remove_dir_all(&content).await;
-        } else if content.is_file() {
+    if inside(&content) {
+        if content.is_file() {
             let _ = tokio::fs::remove_file(&content).await;
+            if let Some(parent) = content.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        } else if content.is_dir() {
+            dirs.insert(content);
+        }
+    }
+    // Les plus profonds d'abord ; `remove_dir` échoue sur un dossier non vide.
+    let mut ordered: Vec<PathBuf> = dirs.into_iter().collect();
+    ordered.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for dir in ordered {
+        let mut current = dir;
+        while inside(&current) {
+            if tokio::fs::remove_dir(&current).await.is_err() {
+                break;
+            }
+            if !current.pop() {
+                break;
+            }
         }
     }
 }
+
+/// Délai maximal d'attente de la fin des tâches annulées avant de supprimer
+/// leurs fichiers.
+const CANCEL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_files: bool) {
     let targets = resolve_hashes(state, hashes).await;
     let removed = state.torrents.remove_many(&targets).await;
     let removed_hashes: Vec<String> = removed.iter().map(|t| t.hash.clone()).collect();
-    state.downloads.cancel_many(&removed_hashes);
+    // Attendre la fin réelle des tâches annulées : sinon elles pourraient
+    // encore écrire (ou déplacer un extrait) après la suppression des fichiers.
+    if !state
+        .downloads
+        .cancel_and_wait(&removed_hashes, CANCEL_WAIT_TIMEOUT)
+        .await
+    {
+        state.log(
+            "WARN",
+            "Un téléchargement annulé ne s'est pas arrêté à temps ; suppression des fichiers quand même",
+        );
+    }
     let token = state
         .config
         .read(|c| c.alldebrid_token.trim().to_string())
@@ -916,7 +967,11 @@ mod ops_more_tests {
     async fn add_magnet_ready_fields_duplicate_and_options() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        let custom_dir = app.dir.child("custom").to_string_lossy().to_string();
+        let custom_dir = app
+            .dir
+            .child("downloads/custom")
+            .to_string_lossy()
+            .to_string();
         let magnet = format!(
             "magnet:?xt=urn:btih:{}&dn=ready-add&tr=udp%3A%2F%2Ftracker.example%3A80",
             "1".repeat(40)
@@ -1180,6 +1235,130 @@ mod ops_more_tests {
         }
         delete_torrents(&app.state, &["all".to_string()], false).await;
         assert!(app.state.torrents.list().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_files_keeps_a_folder_shared_with_another_torrent() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let save = app.dir.child("downloads");
+        let shared = save.join("Pack");
+        tokio::fs::create_dir_all(shared.join("A")).await.unwrap();
+        let a_file = shared.join("A/a.mkv");
+        let b_file = shared.join("b.mkv");
+        let foreign = shared.join("notes.txt");
+        tokio::fs::write(&a_file, b"a").await.unwrap();
+        tokio::fs::write(&b_file, b"b").await.unwrap();
+        tokio::fs::write(&foreign, b"n").await.unwrap();
+        // Fichier partiel propre au torrent A, et staging d'extraction orphelin.
+        let a_part = crate::downloader::part_path(&shared.join("A/a2.mkv"), "uida");
+        tokio::fs::write(&a_part, b"p").await.unwrap();
+        let staging = shared.join(format!("{}x", crate::extract::staging_prefix("uida")));
+        tokio::fs::create_dir_all(&staging).await.unwrap();
+
+        let make = |uid: &str, hash: String, files: Vec<TorrentFile>| {
+            let mut t = Torrent::default();
+            t.uid = uid.into();
+            t.hash = hash;
+            t.name = "Pack".into();
+            t.save_path = save.to_string_lossy().to_string();
+            t.base_dir = shared.to_string_lossy().to_string();
+            t.content_path = shared.to_string_lossy().to_string();
+            t.files = files;
+            t.state = TorrentState::Completed;
+            t
+        };
+        insert_torrent(
+            &app,
+            make(
+                "uida",
+                "a".repeat(40),
+                vec![file("A/a.mkv", 1, true), file("A/a2.mkv", 1, true)],
+            ),
+        )
+        .await;
+        insert_torrent(
+            &app,
+            make("uidb", "b".repeat(40), vec![file("b.mkv", 1, true)]),
+        )
+        .await;
+
+        // Le dossier de contenu est partagé : seuls les fichiers de A partent.
+        delete_torrents(&app.state, &["a".repeat(40)], true).await;
+        assert!(!a_file.exists());
+        assert!(!a_part.exists());
+        assert!(!staging.exists());
+        assert!(!shared.join("A").exists());
+        assert!(b_file.exists());
+        assert!(foreign.exists());
+
+        // Un fichier étranger empêche la suppression du dossier.
+        delete_torrents(&app.state, &["b".repeat(40)], true).await;
+        assert!(!b_file.exists());
+        assert!(foreign.exists());
+        tokio::fs::remove_file(&foreign).await.unwrap();
+
+        // Dossier devenu vide : supprimé, mais jamais le dossier de destination.
+        tokio::fs::write(&b_file, b"b").await.unwrap();
+        insert_torrent(
+            &app,
+            make("uidc", "c".repeat(40), vec![file("b.mkv", 1, true)]),
+        )
+        .await;
+        delete_torrents(&app.state, &["c".repeat(40)], true).await;
+        assert!(!shared.exists());
+        assert!(save.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_refuses_save_paths_outside_allowed_roots() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let outside = app.dir.child("outside").to_string_lossy().to_string();
+        let o = AddOptions {
+            save_path: outside.clone(),
+            ..Default::default()
+        };
+        let err = add_direct(
+            &app.state,
+            "http://127.0.0.1:9/file.bin",
+            "file.bin",
+            10,
+            "direct",
+            o.clone(),
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("refusé"), "{err}");
+        let magnet = format!("magnet:?xt=urn:btih:{}", "9".repeat(40));
+        let err = add_magnet(&app.state, &magnet, o).await.unwrap_err();
+        assert!(err.contains("refusé"), "{err}");
+        assert!(app.state.torrents.list().await.is_empty());
+        assert_eq!(mock.with_inner(|s| s.upload_count), 0);
+
+        // Sous-dossier du dossier par défaut : accepté.
+        let inside = app.dir.child("downloads/sub").to_string_lossy().to_string();
+        let hash = add_direct(
+            &app.state,
+            "http://127.0.0.1:9/file.bin",
+            "file.bin",
+            10,
+            "direct",
+            AddOptions {
+                save_path: inside.clone(),
+                ..Default::default()
+            },
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            app.state.torrents.get(&hash).await.unwrap().save_path,
+            inside
+        );
     }
 
     #[tokio::test]

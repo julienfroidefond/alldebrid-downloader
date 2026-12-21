@@ -6,13 +6,19 @@
 //!   sous un seul verrou) ;
 //! - la libération du créneau si la réservation est abandonnée (`Slot` lâché
 //!   sans être démarré) ;
-//! - la libération du créneau à la fin de la tâche, y compris en cas de
-//!   panique, sans jamais retirer une entrée qui l'a remplacée entre-temps ;
+//! - la libération du créneau à la fin *réelle* de la tâche, y compris en cas
+//!   de panique ou d'annulation, sans jamais retirer une entrée qui l'a
+//!   remplacée entre-temps : une tâche annulée occupe son créneau tant
+//!   qu'elle tourne (pas de dépassement de la limite de téléchargements, pas
+//!   de relance concurrente du même hash) ;
+//! - la possibilité d'attendre la fin réelle d'une tâche annulée
+//!   (`cancel_and_wait`), avant de supprimer ses fichiers par exemple ;
 //! - le réveil du worker à chaque fin de tâche.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -22,6 +28,9 @@ use uuid::Uuid;
 struct DownloadControl {
     id: Uuid,
     cancel: CancellationToken,
+    /// Déclenché quand la tâche se termine réellement (ou que la réservation
+    /// est abandonnée) : permet d'attendre la fin d'une tâche annulée.
+    finished: CancellationToken,
 }
 
 type Controls = Arc<Mutex<HashMap<String, DownloadControl>>>;
@@ -88,11 +97,13 @@ impl Downloads {
         }
         let id = Uuid::new_v4();
         let cancel = CancellationToken::new();
+        let finished = CancellationToken::new();
         map.insert(
             hash.to_string(),
             DownloadControl {
                 id,
                 cancel: cancel.clone(),
+                finished: finished.clone(),
             },
         );
         Ok(Slot {
@@ -100,30 +111,18 @@ impl Downloads {
             hash: hash.to_string(),
             id,
             cancel: Some(cancel),
+            finished: Some(finished),
         })
     }
 
-    /// Annule le téléchargement de `hash` et libère immédiatement son créneau.
+    /// Annule le téléchargement de `hash`. Le créneau reste occupé jusqu'à la
+    /// fin réelle de la tâche, qui le libère elle-même.
     pub fn cancel(&self, hash: &str) {
-        let removed = lock(&self.controls).remove(hash);
-        if let Some(c) = removed {
-            c.cancel.cancel();
-        }
-    }
-
-    /// `cancel` pour chacun des hashes.
-    pub fn cancel_many(&self, hashes: &[String]) {
-        let removed: Vec<DownloadControl> = {
-            let mut map = lock(&self.controls);
-            hashes.iter().filter_map(|h| map.remove(h)).collect()
-        };
-        for c in removed {
-            c.cancel.cancel();
-        }
+        self.interrupt_many(&[hash.to_string()]);
     }
 
     /// Demande l'arrêt des téléchargements sans libérer leur créneau : chaque
-    /// tâche le libère elle-même en se terminant (utilisé pour la pause).
+    /// tâche le libère elle-même en se terminant (pause, suppression).
     pub fn interrupt_many(&self, hashes: &[String]) {
         let map = lock(&self.controls);
         for h in hashes {
@@ -131,6 +130,29 @@ impl Downloads {
                 c.cancel.cancel();
             }
         }
+    }
+
+    /// Annule les téléchargements des `hashes` puis attend la fin réelle de
+    /// leurs tâches (au plus `timeout`). Renvoie `false` si une tâche ne
+    /// s'est pas terminée à temps.
+    pub async fn cancel_and_wait(&self, hashes: &[String], timeout: Duration) -> bool {
+        let waits: Vec<CancellationToken> = {
+            let map = lock(&self.controls);
+            hashes
+                .iter()
+                .filter_map(|h| map.get(h))
+                .map(|c| {
+                    c.cancel.cancel();
+                    c.finished.clone()
+                })
+                .collect()
+        };
+        let all = async {
+            for finished in waits {
+                finished.cancelled().await;
+            }
+        };
+        tokio::time::timeout(timeout, all).await.is_ok()
     }
 }
 
@@ -142,6 +164,7 @@ pub struct Slot<'a> {
     id: Uuid,
     /// `None` une fois démarré : le nettoyage revient alors à la tâche.
     cancel: Option<CancellationToken>,
+    finished: Option<CancellationToken>,
 }
 
 impl Slot<'_> {
@@ -154,11 +177,13 @@ impl Slot<'_> {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let cancel = self.cancel.take().expect("créneau déjà démarré");
+        let finished = self.finished.take().expect("créneau déjà démarré");
         let guard = FinishGuard {
             controls: self.downloads.controls.clone(),
             notify: self.downloads.notify.clone(),
             hash: std::mem::take(&mut self.hash),
             id: self.id,
+            finished,
         };
         let fut = task(cancel);
         tokio::spawn(async move {
@@ -176,6 +201,9 @@ impl Drop for Slot<'_> {
             // Réservation abandonnée : aucun téléchargement n'a démarré, pas
             // de réveil du worker (il vient justement de renoncer).
             release(&self.downloads.controls, &self.hash, self.id);
+            if let Some(finished) = &self.finished {
+                finished.cancel();
+            }
         }
     }
 }
@@ -186,11 +214,13 @@ struct FinishGuard {
     notify: Arc<Notify>,
     hash: String,
     id: Uuid,
+    finished: CancellationToken,
 }
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
         release(&self.controls, &self.hash, self.id);
+        self.finished.cancel();
         self.notify.notify_one();
     }
 }
@@ -198,7 +228,6 @@ impl Drop for FinishGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::sync::oneshot;
 
     fn downloads() -> (Downloads, Arc<Notify>) {
@@ -256,33 +285,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_signals_task_and_frees_slot_immediately() {
+    async fn cancel_keeps_slot_until_task_really_ends() {
         let (d, _) = downloads();
-        let (tx, rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (seen_tx, seen_rx) = oneshot::channel();
         d.reserve("a", 1).unwrap().start(|cancel| async move {
             cancel.cancelled().await;
-            let _ = tx.send(());
+            let _ = seen_tx.send(());
+            // Nettoyage encore en cours après l'annulation.
+            let _ = release_rx.await;
         });
         d.cancel("a");
-        assert!(!d.is_running("a"));
-        tokio::time::timeout(Duration::from_secs(2), rx)
-            .await
-            .unwrap()
-            .unwrap();
+        seen_rx.await.unwrap();
+        // Le créneau reste occupé : ni dépassement de capacité, ni relance.
+        assert!(d.is_running("a"));
+        assert!(matches!(d.reserve("b", 1), Err(Refused::Full)));
+        assert!(matches!(d.reserve("a", 2), Err(Refused::AlreadyRunning)));
+        release_tx.send(()).unwrap();
+        wait_until(|| !d.is_running("a")).await;
+    }
 
-        // cancel_many : plusieurs entrées, hashes inconnus ignorés.
-        let (tx_b, rx_b) = oneshot::channel();
-        d.reserve("b", 3).unwrap().start(|cancel| async move {
+    #[tokio::test]
+    async fn cancel_and_wait_returns_after_task_end() {
+        let (d, _) = downloads();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_task = done.clone();
+        d.reserve("a", 3).unwrap().start(|cancel| async move {
             cancel.cancelled().await;
-            let _ = tx_b.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            done_task.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        let _c = d.reserve("c", 3).unwrap();
-        d.cancel_many(&["b".into(), "c".into(), "x".into()]);
-        assert_eq!(d.running(), 0);
-        tokio::time::timeout(Duration::from_secs(2), rx_b)
-            .await
-            .unwrap()
-            .unwrap();
+        // Réservation non démarrée : son abandon compte comme une fin.
+        let pending = d.reserve("b", 3).unwrap();
+        let dropper = async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(pending);
+        };
+        let hashes: Vec<String> = vec!["a".into(), "b".into(), "x".into()];
+        let (finished, ()) =
+            tokio::join!(d.cancel_and_wait(&hashes, Duration::from_secs(2)), dropper);
+        assert!(finished);
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!d.is_running("a"));
+        assert!(!d.is_running("b"));
+
+        // Une tâche qui ignore l'annulation : délai dépassé signalé.
+        d.reserve("c", 3).unwrap().start(|_| async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert!(
+            !d.cancel_and_wait(&["c".into()], Duration::from_millis(30))
+                .await
+        );
     }
 
     #[tokio::test]
@@ -309,8 +363,10 @@ mod tests {
         d.reserve("a", 2).unwrap().start(|_| async move {
             let _ = rx.await;
         });
-        // Suppression puis relance du même hash pendant que l'ancienne tâche vit.
-        d.cancel("a");
+        // Relance du même hash après la fin de l'ancienne tâche : simulée en
+        // retirant l'entrée (cas d'une réservation abandonnée puis refaite).
+        let old_id = lock(&d.controls).get("a").unwrap().id;
+        release(&d.controls, "a", old_id);
         let _new = d.reserve("a", 2).unwrap();
         tx.send(()).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;

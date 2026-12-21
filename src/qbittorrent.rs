@@ -1807,7 +1807,7 @@ mod tests {
         let app = TestApp::new(&mock).await;
         let router = app.router();
         let cookie = login(&router).await;
-        let dest = app.dir.child("dest");
+        let dest = app.dir.child("downloads/dest");
         let dest_str = dest.to_string_lossy().to_string();
 
         let ready = format!("magnet:?xt=urn:btih:{}&dn=ready-mp", "1".repeat(40));
