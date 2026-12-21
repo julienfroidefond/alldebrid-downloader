@@ -87,6 +87,51 @@ fn hash_not_found() -> Response {
     err_text(StatusCode::NOT_FOUND, "Torrent hash was not found")
 }
 
+// ---------------------------------------------------------------------------
+// Torrents exposés aux *arr
+//
+// Option « signaler l'échec aux *arr » : un torrent en échec définitif
+// ([`Torrent::definitive_failure`]) disparaît de l'API qBittorrent comme s'il
+// avait été supprimé, pour que Sonarr/Radarr le passent en échec et relancent
+// une recherche. Il reste dans le registre (et dans l'interface web) : relancé
+// depuis l'interface, il réapparaît dès qu'il n'est plus en échec définitif.
+// Les actions visant explicitement son hash (ex. `torrents/delete`) restent
+// appliquées normalement.
+// ---------------------------------------------------------------------------
+
+/// Instantané des torrents visibles des *arr.
+async fn arr_torrents(state: &AppState) -> Vec<Torrent> {
+    let policy = state.config.read(|c| c.arr_failure_policy()).await;
+    state
+        .torrents
+        .read(|ts| ts.filter(|t| !t.hidden_from_arr(policy)).cloned().collect())
+        .await
+}
+
+/// Torrent visible des *arr, `None` s'il est inconnu ou masqué.
+async fn arr_torrent(state: &AppState, hash: &str) -> Option<Torrent> {
+    let policy = state.config.read(|c| c.arr_failure_policy()).await;
+    state
+        .torrents
+        .get(hash)
+        .await
+        .filter(|t| !t.hidden_from_arr(policy))
+}
+
+/// Hashes visés par une action groupée : `all` ne désigne que les torrents
+/// visibles des *arr ; une liste explicite est conservée telle quelle.
+async fn arr_hashes(state: &AppState, hashes: Vec<String>) -> Vec<String> {
+    if hashes.iter().any(|h| h.eq_ignore_ascii_case("all")) {
+        arr_torrents(state)
+            .await
+            .into_iter()
+            .map(|t| t.hash)
+            .collect()
+    } else {
+        hashes
+    }
+}
+
 /// ETA « inconnue » selon la convention qBittorrent (100 jours).
 const ETA_UNKNOWN: i64 = 8_640_000;
 
@@ -519,7 +564,7 @@ pub async fn torrents_info(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let torrents = state.torrents.list().await;
+    let torrents = arr_torrents(&state).await;
     let mut list: Vec<&Torrent> = torrents.iter().collect();
 
     if let Some(h) = q.get("hashes") {
@@ -768,6 +813,7 @@ pub async fn torrents_delete(
     if hashes.is_empty() {
         return ok_text("Ok.");
     }
+    let hashes = arr_hashes(&state, hashes).await;
     let delete_files = form
         .get("deleteFiles")
         .map(|v| v == "true" || v == "1")
@@ -782,6 +828,7 @@ pub async fn torrents_pause(
 ) -> Response {
     let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
     if !hashes.is_empty() {
+        let hashes = arr_hashes(&state, hashes).await;
         ops::pause_torrents(&state, &hashes).await;
     }
     ok_text("Ok.")
@@ -793,6 +840,7 @@ pub async fn torrents_resume(
 ) -> Response {
     let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
     if !hashes.is_empty() {
+        let hashes = arr_hashes(&state, hashes).await;
         ops::resume_torrents(&state, &hashes).await;
     }
     ok_text("Ok.")
@@ -806,7 +854,11 @@ pub async fn torrents_set_category(
     State(state): State<Arc<AppState>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
+    let hashes = arr_hashes(
+        &state,
+        split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or("")),
+    )
+    .await;
     let category = form
         .get("category")
         .cloned()
@@ -902,7 +954,7 @@ pub async fn torrents_set_location(Form(form): Form<HashMap<String, String>>) ->
 
 /// `torrents/tags` : tags connus (portés par au moins un torrent).
 pub async fn tags(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let torrents = state.torrents.list().await;
+    let torrents = arr_torrents(&state).await;
     Json(json!(known_tags(&torrents)))
 }
 
@@ -915,7 +967,7 @@ pub async fn add_tags(
     if added.is_empty() {
         return ok_text("Ok.");
     }
-    let list = ops::resolve_hashes(&state, &hashes).await;
+    let list = ops::resolve_hashes(&state, &arr_hashes(&state, hashes).await).await;
     let extra = added.join(",");
     state
         .torrents
@@ -939,7 +991,7 @@ pub async fn remove_tags(
 ) -> Response {
     let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
     let removed = parse_tags(form.get("tags").map(|s| s.as_str()).unwrap_or(""));
-    let list = ops::resolve_hashes(&state, &hashes).await;
+    let list = ops::resolve_hashes(&state, &arr_hashes(&state, hashes).await).await;
     strip_tags(&state, &list, &removed).await;
     ok_text("Ok.")
 }
@@ -1000,7 +1052,7 @@ pub async fn torrents_files(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.torrents.get(&hash).await else {
+    let Some(t) = arr_torrent(&state, &hash).await else {
         return hash_not_found();
     };
     let files: Vec<Value> = t
@@ -1039,7 +1091,7 @@ pub async fn torrents_properties(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.torrents.get(&hash).await else {
+    let Some(t) = arr_torrent(&state, &hash).await else {
         return hash_not_found();
     };
     let size = t.effective_size();
@@ -1099,7 +1151,7 @@ pub async fn torrents_trackers(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.torrents.get(&hash).await else {
+    let Some(t) = arr_torrent(&state, &hash).await else {
         return hash_not_found();
     };
     let mut trackers: Vec<Value> = Vec::new();
@@ -1251,7 +1303,7 @@ fn transfer_info_value(torrents: &[Torrent]) -> Value {
 }
 
 pub async fn transfer_info(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let torrents = state.torrents.list().await;
+    let torrents = arr_torrents(&state).await;
     Json(transfer_info_value(&torrents))
 }
 
@@ -1262,7 +1314,7 @@ pub async fn sync_maindata(
     // Révision lue avant l'instantané : une mutation concurrente donnera au
     // plus une réponse complète de trop, jamais un changement manqué.
     let cur = state.torrents.revision();
-    let torrents = state.torrents.list().await;
+    let torrents = arr_torrents(&state).await;
     if let Some(rid) = q.get("rid").and_then(|s| s.parse::<u64>().ok())
         && rid == cur
         && rid != 0
@@ -2373,6 +2425,167 @@ mod tests {
         .await;
         let sync = body_json(resp).await;
         assert_eq!(sync["full_update"], true);
+    }
+
+    /// Option « signaler l'échec aux *arr » : un torrent en échec définitif
+    /// disparaît de l'API qBittorrent (nouvelle révision), reste dans le
+    /// registre, et réapparaît après une relance depuis l'interface.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn definitive_failures_are_hidden_from_arr_when_enabled() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let dead = "d".repeat(40);
+        let alive = "a".repeat(40);
+        mock.with_inner(|s| {
+            s.insert_magnet(900, &dead, "dead", 15, vec![]);
+        });
+        let mut t = torrent(&dead, "dead");
+        t.alldebrid_id = Some(900);
+        t.state = TorrentState::Error;
+        t.availability = Availability::Unavailable;
+        t.error = Some("Introuvable".into());
+        insert(&app, t).await;
+        let mut t = torrent(&alive, "alive");
+        t.state = TorrentState::Downloading;
+        insert(&app, t).await;
+
+        let info = || async {
+            let resp = send(&router, get_req("/api/v2/torrents/info", Some(&cookie))).await;
+            let list = body_json(resp).await;
+            let mut hashes: Vec<String> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["hash"].as_str().unwrap().to_string())
+                .collect();
+            hashes.sort();
+            hashes
+        };
+        let status = |ep: &'static str| {
+            let router = router.clone();
+            let cookie = cookie.clone();
+            let dead = dead.clone();
+            async move {
+                send(
+                    &router,
+                    get_req(&format!("/api/v2/torrents/{ep}?hash={dead}"), Some(&cookie)),
+                )
+                .await
+                .status()
+            }
+        };
+
+        // Option inactive (défaut) : le torrent en erreur reste visible.
+        crate::manager::sync_arr_failure_reports(&app.state).await;
+        assert_eq!(info().await, vec![alive.clone(), dead.clone()]);
+        for ep in ["properties", "files", "trackers"] {
+            assert_eq!(status(ep).await, StatusCode::OK, "{ep}");
+        }
+
+        // Option active (sans relance automatique : échec définitif immédiat).
+        let rid = app.state.torrents.revision();
+        crate::test_support::patch_config(
+            &app.state,
+            ConfigPatch {
+                report_failures_to_arr: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        crate::manager::sync_arr_failure_reports(&app.state).await;
+        assert_ne!(app.state.torrents.revision(), rid);
+        assert!(
+            app.state
+                .torrents
+                .get(&dead)
+                .await
+                .unwrap()
+                .arr_failure_reported
+        );
+        assert_eq!(info().await, vec![alive.clone()]);
+        for ep in ["properties", "files", "trackers"] {
+            assert_eq!(status(ep).await, StatusCode::NOT_FOUND, "{ep}");
+        }
+        let resp = send(
+            &router,
+            get_req(&format!("/api/v2/sync/maindata?rid={rid}"), Some(&cookie)),
+        )
+        .await;
+        let sync = body_json(resp).await;
+        assert_eq!(sync["full_update"], true);
+        let map = sync["torrents"].as_object().unwrap();
+        assert!(map.contains_key(&alive));
+        assert!(!map.contains_key(&dead));
+
+        // Journal : une seule fois.
+        crate::manager::sync_arr_failure_reports(&app.state).await;
+        let logged = app
+            .state
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.level == "INFO" && l.message.contains("signalé aux *arr"))
+            .count();
+        assert_eq!(logged, 1);
+
+        // `hashes=all` ignore le torrent masqué (la pause le ferait réapparaître).
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/pause",
+                Some(&cookie),
+                &[("hashes", "all")],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!app.state.torrents.get(&dead).await.unwrap().paused);
+        assert!(app.state.torrents.get(&alive).await.unwrap().paused);
+
+        // Relance depuis l'interface : il n'est plus en échec définitif.
+        ops::retry_torrent(&app.state, &dead).await.unwrap();
+        assert_eq!(
+            app.state.torrents.get(&dead).await.unwrap().state,
+            TorrentState::Fetching
+        );
+        let rid = app.state.torrents.revision();
+        crate::manager::sync_arr_failure_reports(&app.state).await;
+        assert_ne!(app.state.torrents.revision(), rid);
+        assert!(
+            !app.state
+                .torrents
+                .get(&dead)
+                .await
+                .unwrap()
+                .arr_failure_reported
+        );
+        assert_eq!(info().await, vec![alive.clone(), dead.clone()]);
+        assert_eq!(status("properties").await, StatusCode::OK);
+
+        // De nouveau masqué : une suppression explicite reste appliquée.
+        app.state
+            .torrents
+            .edit(&dead, |t| {
+                t.state = TorrentState::Error;
+                t.availability = Availability::Unavailable;
+            })
+            .await;
+        assert_eq!(info().await, vec![alive.clone()]);
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/delete",
+                Some(&cookie),
+                &[("hashes", &dead)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(app.state.torrents.get(&dead).await.is_none());
     }
 
     /// Non-régression : la progression d'un téléchargement (mutation déférée,

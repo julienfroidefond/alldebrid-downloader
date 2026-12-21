@@ -8,6 +8,8 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
+use crate::model::{ArrFailurePolicy, MAX_AUTO_RETRIES};
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct CategoryConfig {
@@ -37,6 +39,14 @@ pub struct Config {
     pub add_paused_default: bool,
     pub auto_retry_unavailable: bool,
     pub auto_retry_interval_secs: u64,
+    /// Signale aux *arr les torrents en échec définitif chez AllDebrid en les
+    /// retirant de l'API qBittorrent (voir [`Torrent::definitive_failure`]).
+    ///
+    /// [`Torrent::definitive_failure`]: crate::model::Torrent::definitive_failure
+    pub report_failures_to_arr: bool,
+    /// Relances automatiques infructueuses avant signalement (sans effet si la
+    /// relance automatique est désactivée : le signalement est alors immédiat).
+    pub report_failure_after: u32,
 }
 
 /// Bornes des réglages numériques : source unique pour l'UI web et l'API qBittorrent.
@@ -44,6 +54,10 @@ pub const MAX_CONCURRENT_DOWNLOADS: RangeInclusive<usize> = 1..=20;
 pub const DOWNLOAD_PARALLELISM: RangeInclusive<usize> = 1..=8;
 pub const AD_POLL_INTERVAL_SECS: RangeInclusive<u64> = 1..=60;
 pub const AUTO_RETRY_INTERVAL_SECS: RangeInclusive<u64> = 60..=7 * 24 * 3600;
+/// Au-delà de `MAX_AUTO_RETRIES`, plus aucune relance n'a lieu : le plafond
+/// des relances suffit alors à rendre l'échec définitif.
+pub const REPORT_FAILURE_AFTER: RangeInclusive<u32> = 1..=MAX_AUTO_RETRIES;
+pub const DEFAULT_REPORT_FAILURE_AFTER: u32 = 3;
 pub const DEFAULT_LISTEN_PORT: u16 = 3000;
 /// Adresse d'écoute par défaut (locale : rien n'est exposé sans action explicite).
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1";
@@ -85,6 +99,8 @@ pub struct ConfigPatch {
     pub add_paused_default: Option<bool>,
     pub auto_retry_unavailable: Option<bool>,
     pub auto_retry_interval_secs: Option<u64>,
+    pub report_failures_to_arr: Option<bool>,
+    pub report_failure_after: Option<u32>,
     pub listen_addr: Option<String>,
     pub listen_port: Option<u16>,
 }
@@ -281,6 +297,8 @@ impl Default for Config {
             add_paused_default: false,
             auto_retry_unavailable: false,
             auto_retry_interval_secs: 3600,
+            report_failures_to_arr: false,
+            report_failure_after: DEFAULT_REPORT_FAILURE_AFTER,
         }
     }
 }
@@ -406,6 +424,14 @@ pub fn path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 impl Config {
+    /// Politique de signalement des échecs aux *arr, `None` si l'option est inactive.
+    pub fn arr_failure_policy(&self) -> Option<ArrFailurePolicy> {
+        self.report_failures_to_arr.then_some(ArrFailurePolicy {
+            auto_retry: self.auto_retry_unavailable,
+            after: self.report_failure_after,
+        })
+    }
+
     pub fn load(path: &Path) -> Self {
         let mut cfg: Config = match fs::read_to_string(path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
@@ -454,6 +480,9 @@ impl Config {
             *AUTO_RETRY_INTERVAL_SECS.start(),
             *AUTO_RETRY_INTERVAL_SECS.end(),
         );
+        self.report_failure_after = self
+            .report_failure_after
+            .clamp(*REPORT_FAILURE_AFTER.start(), *REPORT_FAILURE_AFTER.end());
         if self.listen_port == 0 {
             self.listen_port = DEFAULT_LISTEN_PORT;
         }
@@ -549,6 +578,12 @@ impl Config {
         }
         if let Some(i) = patch.auto_retry_interval_secs {
             self.auto_retry_interval_secs = i;
+        }
+        if let Some(b) = patch.report_failures_to_arr {
+            self.report_failures_to_arr = b;
+        }
+        if let Some(n) = patch.report_failure_after {
+            self.report_failure_after = n;
         }
         if let Some(a) = listen_addr {
             self.listen_addr = a;
@@ -845,6 +880,48 @@ mod config_more_tests {
         assert!(!cfg.add_paused_default);
         assert!(!cfg.auto_retry_unavailable);
         assert_eq!(cfg.auto_retry_interval_secs, 3600);
+        assert!(!cfg.report_failures_to_arr);
+        assert_eq!(cfg.report_failure_after, DEFAULT_REPORT_FAILURE_AFTER);
+        assert_eq!(cfg.arr_failure_policy(), None);
+    }
+
+    #[test]
+    fn report_failures_settings_are_bounded_and_drive_the_policy() {
+        let mut cfg = Config::default();
+        cfg.report_failure_after = 0;
+        cfg.normalize();
+        assert_eq!(cfg.report_failure_after, 1);
+        cfg.report_failure_after = 999;
+        cfg.normalize();
+        assert_eq!(cfg.report_failure_after, MAX_AUTO_RETRIES);
+
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                report_failures_to_arr: Some(true),
+                report_failure_after: Some(5),
+                auto_retry_unavailable: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(changes.changed);
+        assert_eq!(
+            cfg.arr_failure_policy(),
+            Some(ArrFailurePolicy {
+                auto_retry: true,
+                after: 5
+            })
+        );
+        cfg.apply_patch(ConfigPatch {
+            report_failure_after: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.report_failure_after, 1);
+
+        // Ancienne configuration sans les champs : valeurs par défaut.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.report_failures_to_arr);
+        assert_eq!(old.report_failure_after, DEFAULT_REPORT_FAILURE_AFTER);
     }
 
     #[test]

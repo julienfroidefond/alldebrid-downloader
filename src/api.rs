@@ -2,7 +2,7 @@ use crate::alldebrid::AdUserInfo;
 use crate::auth::{ClientIp, cookie_value, is_authenticated, verify_current_password};
 use crate::config::{ConfigError, ConfigPatch, TokenChange, TokenUpdate};
 use crate::manager::refresh_alldebrid_user;
-use crate::model::{Availability, Phase, Torrent, TorrentState, now};
+use crate::model::{ArrFailurePolicy, Availability, Phase, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::{AppState, LogEntry};
 use axum::Json;
@@ -49,10 +49,13 @@ pub struct TorrentView {
     effective_size: u64,
     cloud_progress: f64,
     extracting: bool,
+    /// Échec définitif signalé à Sonarr/Radarr : le torrent est masqué de
+    /// l'API qBittorrent (option `report_failures_to_arr`).
+    reported_to_arr: bool,
 }
 
 impl TorrentView {
-    fn from_torrent(t: &Torrent) -> Self {
+    fn from_torrent(t: &Torrent, arr_policy: Option<ArrFailurePolicy>) -> Self {
         let files_total = t.files.iter().filter(|f| f.selected).count();
         let files_done = t
             .files
@@ -71,6 +74,7 @@ impl TorrentView {
             effective_size: t.effective_size(),
             cloud_progress: t.cloud_progress(),
             extracting: t.is_extracting(),
+            reported_to_arr: t.hidden_from_arr(arr_policy),
             torrent: t.clone(),
         }
     }
@@ -118,12 +122,15 @@ fn disk_space(path: &str) -> (u64, u64) {
 
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     let cfg = state.config.get().await;
+    let arr_policy = cfg.arr_failure_policy();
     let (mut views, counts, dl_speed, downloaded) = state
         .torrents
         .read(|ts| {
             let map: Vec<&Torrent> = ts.collect();
-            let views: Vec<TorrentView> =
-                map.iter().copied().map(TorrentView::from_torrent).collect();
+            let views: Vec<TorrentView> = map
+                .iter()
+                .map(|t| TorrentView::from_torrent(t, arr_policy))
+                .collect();
             let total = map.len();
             let downloading = map
                 .iter()
@@ -269,6 +276,8 @@ pub struct SettingsView {
     add_paused_default: bool,
     auto_retry_unavailable: bool,
     auto_retry_interval_secs: u64,
+    report_failures_to_arr: bool,
+    report_failure_after: u32,
     data_dir: String,
     version: String,
     alldebrid_user: Option<AdUserInfo>,
@@ -319,6 +328,8 @@ async fn build_settings(state: &Arc<AppState>) -> SettingsView {
         add_paused_default: cfg.add_paused_default,
         auto_retry_unavailable: cfg.auto_retry_unavailable,
         auto_retry_interval_secs: cfg.auto_retry_interval_secs,
+        report_failures_to_arr: cfg.report_failures_to_arr,
+        report_failure_after: cfg.report_failure_after,
         data_dir: state.data_dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         alldebrid_user: user,
@@ -356,6 +367,8 @@ pub struct UpdateSettings {
     add_paused_default: Option<bool>,
     auto_retry_unavailable: Option<bool>,
     auto_retry_interval_secs: Option<u64>,
+    report_failures_to_arr: Option<bool>,
+    report_failure_after: Option<u32>,
     listen_addr: Option<String>,
     listen_port: Option<u16>,
 }
@@ -411,6 +424,8 @@ pub async fn settings_update(
         add_paused_default: upd.add_paused_default,
         auto_retry_unavailable: upd.auto_retry_unavailable,
         auto_retry_interval_secs: upd.auto_retry_interval_secs,
+        report_failures_to_arr: upd.report_failures_to_arr,
+        report_failure_after: upd.report_failure_after,
         listen_addr: upd.listen_addr,
         listen_port: upd.listen_port,
     };
@@ -913,6 +928,63 @@ mod tests {
         let samples = v["samples"].as_array().unwrap();
         assert_eq!(samples.len(), 1);
         assert!(samples[0]["speed_max"].as_u64().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_failures_settings_and_dashboard_flag() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failures_to_arr"], false);
+        assert_eq!(v["report_failure_after"], 3);
+
+        let mut dead = torrent(&"d".repeat(40), "dead");
+        dead.state = TorrentState::Error;
+        dead.availability = Availability::Unavailable;
+        app.state.torrents.insert(dead).await;
+        let flag = || async {
+            let resp = send(&router, get_req("/api/ui/dashboard", Some(&cookie))).await;
+            body_json(resp).await["torrents"][0]["reported_to_arr"].clone()
+        };
+        assert_eq!(flag().await, false);
+
+        // Bornes : 0 → 1 ; au-delà du plafond de relances → plafond.
+        let rid = app.state.torrents.revision();
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"report_failures_to_arr": true, "report_failure_after": 0}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failures_to_arr"], true);
+        assert_eq!(v["report_failure_after"], 1);
+        // Changement de visibilité côté qBittorrent : nouvelle révision.
+        assert_ne!(app.state.torrents.revision(), rid);
+        // Relance automatique désactivée : échec définitif immédiat.
+        assert_eq!(flag().await, true);
+
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"report_failure_after": 999, "auto_retry_unavailable": true}),
+            ),
+        )
+        .await;
+        let v = body_json(resp).await;
+        assert_eq!(v["report_failure_after"], crate::model::MAX_AUTO_RETRIES);
+        // Relance automatique active, aucune relance encore tentée : visible.
+        assert_eq!(flag().await, false);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

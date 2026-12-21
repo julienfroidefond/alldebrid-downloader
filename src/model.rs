@@ -163,6 +163,10 @@ pub struct Torrent {
     pub auto_retries: u32,
     /// Plafond de relances automatiques atteint : plus de relance programmée.
     pub auto_retry_exhausted: bool,
+    /// Dernier état connu du signalement d'échec aux *arr (masquage de l'API
+    /// qBittorrent) : sert uniquement à ne journaliser le masquage qu'une fois.
+    /// La visibilité réelle est recalculée par [`Torrent::hidden_from_arr`].
+    pub arr_failure_reported: bool,
     /// Problème AllDebrid transitoire (jeton refusé…) qui bloque un torrent en
     /// attente sans le passer en erreur ; retiré dès que l'API répond de nouveau.
     pub ad_warning: Option<String>,
@@ -179,7 +183,53 @@ pub struct Torrent {
     pub retrying: bool,
 }
 
+/// Politique de signalement des échecs définitifs aux *arr (option
+/// `report_failures_to_arr` active), dérivée de la configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrFailurePolicy {
+    /// Relance automatique des torrents indisponibles activée.
+    pub auto_retry: bool,
+    /// Nombre de relances automatiques consécutives infructueuses au-delà
+    /// duquel l'échec est définitif (`report_failure_after`).
+    pub after: u32,
+}
+
 impl Torrent {
+    /// Échec définitif chez AllDebrid, à signaler à Sonarr/Radarr.
+    ///
+    /// Le torrent doit être en erreur avec une indisponibilité AllDebrid
+    /// (`availability == Unavailable` : introuvable, sans source, listage
+    /// impossible), hors pause et hors relance en cours ; les erreurs locales
+    /// (disque, chemin refusé, liens à déverrouiller) et les refus AllDebrid
+    /// (`Availability::Error`) ne sont pas concernés. L'échec est alors
+    /// définitif si :
+    /// - la relance automatique est désactivée (aucune nouvelle tentative
+    ///   n'aura lieu sans action de l'utilisateur) ;
+    /// - ou le plafond de relances automatiques est atteint
+    ///   (`auto_retry_exhausted`) ;
+    /// - ou `auto_retries`, le nombre de relances automatiques consécutives
+    ///   déjà tentées (toutes échouées puisque le torrent est de nouveau en
+    ///   erreur), atteint le seuil `policy.after`.
+    ///
+    /// `auto_retries` est remis à zéro par une relance manuelle et quand
+    /// AllDebrid a de nouveau le torrent prêt : le torrent redevient alors
+    /// visible des *arr.
+    pub fn definitive_failure(&self, policy: ArrFailurePolicy) -> bool {
+        self.state == TorrentState::Error
+            && self.availability == Availability::Unavailable
+            && !self.paused
+            && !self.retrying
+            && (!policy.auto_retry
+                || self.auto_retry_exhausted
+                || self.auto_retries >= policy.after)
+    }
+
+    /// Torrent masqué de l'API qBittorrent : option active (`policy`
+    /// renseignée) et échec définitif.
+    pub fn hidden_from_arr(&self, policy: Option<ArrFailurePolicy>) -> bool {
+        policy.is_some_and(|p| self.definitive_failure(p))
+    }
+
     /// Étape du torrent, dérivée uniquement de son état interne.
     pub fn phase(&self) -> Phase {
         match self.state {
@@ -1634,6 +1684,70 @@ mod tests {
         assert!(t.begin_retry(false).is_ok());
         assert_eq!(t.auto_retries, 0);
         assert!(!t.auto_retry_exhausted);
+    }
+
+    #[test]
+    fn definitive_failure_rule() {
+        let dead = || Torrent {
+            state: TorrentState::Error,
+            availability: Availability::Unavailable,
+            ..Default::default()
+        };
+        let no_retry = ArrFailurePolicy {
+            auto_retry: false,
+            after: 3,
+        };
+        let retry = ArrFailurePolicy {
+            auto_retry: true,
+            after: 3,
+        };
+        // Sans relance automatique : définitif dès le premier échec.
+        assert!(dead().definitive_failure(no_retry));
+        // Avec relance automatique : seulement au seuil…
+        let mut t = dead();
+        t.auto_retries = 2;
+        assert!(!t.definitive_failure(retry));
+        t.auto_retries = 3;
+        assert!(t.definitive_failure(retry));
+        // … ou une fois le plafond atteint.
+        let mut t = dead();
+        t.auto_retry_exhausted = true;
+        assert!(t.definitive_failure(retry));
+
+        // Exclus : pause, relance en cours, erreur locale ou refus AllDebrid,
+        // torrent hors erreur.
+        let mut paused = dead();
+        paused.paused = true;
+        assert!(!paused.definitive_failure(no_retry));
+        let mut retrying = dead();
+        retrying.retrying = true;
+        assert!(!retrying.definitive_failure(no_retry));
+        for availability in [
+            Availability::Available,
+            Availability::Error,
+            Availability::Unknown,
+            Availability::DebridDownloading,
+        ] {
+            let mut t = dead();
+            t.availability = availability;
+            assert!(!t.definitive_failure(no_retry), "{availability:?}");
+        }
+        let mut fetching = dead();
+        fetching.state = TorrentState::Fetching;
+        assert!(!fetching.definitive_failure(no_retry));
+
+        // Option inactive : jamais masqué.
+        assert!(!dead().hidden_from_arr(None));
+        assert!(dead().hidden_from_arr(Some(no_retry)));
+
+        // Relance manuelle : compteur remis à zéro, le torrent redevient visible.
+        let mut t = dead();
+        t.auto_retries = 5;
+        assert!(t.hidden_from_arr(Some(retry)));
+        t.begin_retry(false).unwrap();
+        assert!(!t.hidden_from_arr(Some(retry)));
+        t.end_retry();
+        assert!(!t.hidden_from_arr(Some(retry)));
     }
 
     #[test]

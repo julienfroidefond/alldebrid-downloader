@@ -63,6 +63,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
             auto_retry(&state).await;
             last_retry_scan = Instant::now();
         }
+        sync_arr_failure_reports(&state).await;
         schedule(&state).await;
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_tick).as_secs_f64().max(0.1);
@@ -492,21 +493,63 @@ async fn update_speeds(state: &Arc<AppState>, dt: f64, last: &mut HashMap<String
     last.retain(|h, _| active_hashes.contains(h));
 }
 
+/// Signalement des échecs aux *arr : met à jour le drapeau
+/// `arr_failure_reported` des torrents dont la visibilité côté API qBittorrent
+/// a changé (nouvelle révision pour `sync/maindata`) et journalise une seule
+/// fois chaque torrent qui devient masqué.
+pub(crate) async fn sync_arr_failure_reports(state: &Arc<AppState>) {
+    let policy = state.config.read(|c| c.arr_failure_policy()).await;
+    let stale: Vec<(TorrentHandle, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| t.hidden_from_arr(policy) != t.arr_failure_reported)
+                .map(|t| (TorrentHandle::of(t), t.name.clone()))
+                .collect()
+        })
+        .await;
+    for (h, name) in stale {
+        let newly_hidden = state
+            .torrents
+            .update_deferred(&h, |t| {
+                let hidden = t.hidden_from_arr(policy);
+                let was = std::mem::replace(&mut t.arr_failure_reported, hidden);
+                hidden && !was
+            })
+            .await
+            .unwrap_or(false);
+        if newly_hidden {
+            state.log(
+                "INFO",
+                format!(
+                    "Échec définitif de « {name} » signalé aux *arr : torrent retiré de l'API qBittorrent (toujours visible ici)"
+                ),
+            );
+        }
+    }
+}
+
 /// Relance automatique des torrents indisponibles. Une échéance absente
 /// (échec pendant une pause, antérieur à l'activation de l'option, listage
 /// impossible…) vaut « due maintenant ». Au-delà de [`MAX_AUTO_RETRIES`]
 /// relances consécutives, plus aucune relance n'est programmée.
+///
+/// Un torrent déjà signalé en échec aux *arr (masqué de l'API qBittorrent)
+/// n'est plus relancé automatiquement : Sonarr/Radarr cherchent une autre
+/// version, et une relance réussie ferait réapparaître un téléchargement
+/// qu'ils ont abandonné. Seule une relance manuelle le remet en circuit.
 async fn auto_retry(state: &Arc<AppState>) {
     let cfg = state.config.get().await;
     if !cfg.auto_retry_unavailable {
         return;
     }
     let now_ts = now();
+    let arr_policy = cfg.arr_failure_policy();
     let eligible = |t: &Torrent| {
         t.availability == Availability::Unavailable
             && !t.paused
             && t.state == TorrentState::Error
             && !t.retrying
+            && !t.hidden_from_arr(arr_policy)
     };
     let exhausted: Vec<(TorrentHandle, String)> = state
         .torrents
@@ -1404,6 +1447,39 @@ mod tests {
             .unwrap();
         let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
         assert_eq!(cur.auto_retries, 0);
+        assert!(!cur.auto_retry_exhausted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_retry_skips_torrents_reported_to_arr() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        enable_auto_retry(&app).await;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                report_failures_to_arr: Some(true),
+                report_failure_after: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        mock.with_inner(|s| {
+            s.insert_magnet(830, &"6".repeat(40), "below", 15, vec![]);
+            s.insert_magnet(831, &"7".repeat(40), "reported", 15, vec![]);
+        });
+        let mut below = unavailable(&"6".repeat(40), "below", 830);
+        below.auto_retries = 1;
+        insert(&app, below).await;
+        let mut reported = unavailable(&"7".repeat(40), "reported", 831);
+        reported.auto_retries = 2;
+        insert(&app, reported).await;
+
+        auto_retry(&app.state).await;
+        // Sous le seuil : relancé ; au seuil : signalé aux *arr, plus relancé.
+        assert_eq!(mock.with_inner(|s| s.restarted_ids.clone()), vec![830]);
+        let cur = app.state.torrents.get(&"7".repeat(40)).await.unwrap();
+        assert_eq!(cur.state, TorrentState::Error);
         assert!(!cur.auto_retry_exhausted);
     }
 
