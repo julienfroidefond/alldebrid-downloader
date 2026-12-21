@@ -29,7 +29,7 @@ fn ok_text(body: &'static str) -> Response {
 fn summarize_add_input(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.to_ascii_lowercase().starts_with("magnet:") {
-        if let Some((_, parsed)) = ops::normalize_magnet(trimmed) {
+        if let Some((_, parsed)) = crate::magnet::normalize_magnet(trimmed) {
             return format!("magnet btih={} ({} caractères)", parsed.hash, trimmed.len());
         }
         return format!("magnet invalide ({} caractères)", trimmed.len());

@@ -1,7 +1,8 @@
 use crate::alldebrid::{AdMagnetStatus, magnet_error_message};
 use crate::downloader::spawn_download;
+use crate::files_plan::{apply_file_selection, flatten_ad_files, plan_paths};
 use crate::model::{Availability, Torrent, TorrentState, now};
-use crate::ops::{apply_file_selection, flatten_ad_files, plan_paths, retry_torrent};
+use crate::ops::retry_torrent;
 use crate::state::{AppState, DownloadControl};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

@@ -425,7 +425,8 @@ async fn send_direct_request(
     let mut current = url::Url::parse(raw_url).map_err(|e| format!("URL invalide : {e}"))?;
     let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
     for attempt in 0..=MAX_DIRECT_REDIRECTS {
-        let (host, addrs) = crate::ops::resolve_public_target(&current, allow_private).await?;
+        let (host, addrs) =
+            crate::net_guard::resolve_public_target(&current, allow_private).await?;
         let mut builder = reqwest::Client::builder()
             .user_agent(format!(
                 "alldebrid-downloader/{}",
