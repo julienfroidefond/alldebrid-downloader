@@ -11,7 +11,9 @@ mod manager;
 mod model;
 mod ops;
 mod qbittorrent;
+mod sessions;
 mod state;
+mod stats;
 mod storage;
 #[cfg(test)]
 mod test_support;

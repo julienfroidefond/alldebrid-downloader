@@ -185,7 +185,7 @@ pub async fn login(
     let password = form.get("password").cloned().unwrap_or_default();
     let throttle_key = format!("{peer_ip}|{username}");
 
-    if let Some(retry_after) = state.login_retry_after(&throttle_key) {
+    if let Some(retry_after) = state.sessions.login_retry_after(&throttle_key) {
         state.log(
             "WARN",
             format!(
@@ -211,7 +211,7 @@ pub async fn login(
         user_ok && pass_ok
     };
     if !valid {
-        state.record_login_failure(&throttle_key);
+        state.sessions.record_login_failure(&throttle_key);
         state.log(
             "WARN",
             format!("Échec de connexion pour « {username} » (ip {peer_ip})"),
@@ -223,8 +223,8 @@ pub async fn login(
         )
             .into_response();
     }
-    state.record_login_success(&throttle_key);
-    let token = state.create_session().await;
+    state.sessions.record_login_success(&throttle_key);
+    let token = state.sessions.create_session().await;
     let secure = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -240,7 +240,7 @@ pub async fn login(
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
-    if state.should_log_login_success(&throttle_key) {
+    if state.sessions.should_log_login_success(&throttle_key) {
         state.log(
             "INFO",
             format!("Connexion réussie : {username} (ip {peer_ip})"),
@@ -251,7 +251,7 @@ pub async fn login(
 
 pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie_value(&headers, "SID") {
-        state.drop_session(&token).await;
+        state.sessions.drop_session(&token).await;
     }
     let mut resp = ok_text("Ok.");
     resp.headers_mut().insert(
@@ -2101,7 +2101,7 @@ mod security_tests {
         );
 
         // Après levée du verrouillage, la connexion redevient possible.
-        app.state.login_attempts.lock().unwrap().clear();
+        app.state.sessions.record_login_success("unknown|admin");
         let resp = send(
             &router,
             post_form(

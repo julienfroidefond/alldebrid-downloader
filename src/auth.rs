@@ -53,7 +53,7 @@ async fn basic_creds_valid(state: &AppState, headers: &HeaderMap) -> bool {
 
 pub async fn is_authenticated(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     if let Some(token) = cookie_value(headers, "SID")
-        && state.is_session_valid(&token).await
+        && state.sessions.is_session_valid(&token).await
     {
         return true;
     }
@@ -150,7 +150,7 @@ mod tests {
 
         assert!(!is_authenticated(state, &HeaderMap::new()).await);
         let mut hc = HeaderMap::new();
-        let token = state.create_session().await;
+        let token = state.sessions.create_session().await;
         hc.insert(
             header::COOKIE,
             HeaderValue::from_str(&format!("SID={token}")).unwrap(),
