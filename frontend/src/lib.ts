@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Phase, Torrent } from "./types";
 
 const nf = (digits: number) =>
@@ -68,15 +68,39 @@ export const ago = (ts?: number | null) => {
 export const plural = (n: number, one: string, many = `${one}s`) =>
   `${fmtNumber(n)} ${n > 1 ? many : one}`;
 
+/** Le serveur ne répond pas (réseau coupé, serveur arrêté, passerelle en erreur). */
+export class NetworkError extends Error {
+  constructor() {
+    super("Serveur injoignable");
+    this.name = "NetworkError";
+  }
+}
+export const isNetworkError = (e: unknown): e is NetworkError => e instanceof NetworkError;
+
 export async function api(path: string, init?: RequestInit) {
-  const r = await fetch(path, { ...init, credentials: "same-origin" });
+  let r: Response;
+  try {
+    r = await fetch(path, { ...init, credentials: "same-origin" });
+  } catch (e) {
+    if ((e as Error)?.name === "AbortError") throw e;
+    throw new NetworkError();
+  }
   if (r.status === 401 || r.status === 403) throw new Error("SESSION");
+  // Passerelle (proxy inverse) sans réponse du serveur.
+  if (r.status === 502 || r.status === 504) throw new NetworkError();
   return r;
 }
+
+/** Message d’erreur lisible d’une réponse JSON `{error}` ou `{errors: […]}`. */
+export const errorMessage = (data: any, status: number): string =>
+  (typeof data?.error === "string" && data.error) ||
+  (Array.isArray(data?.errors) && data.errors.filter(Boolean).join(" · ")) ||
+  `Erreur HTTP ${status}`;
+
 export async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await api(path, init);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `Erreur HTTP ${r.status}`);
+  if (!r.ok) throw new Error(errorMessage(data, r.status));
   return data;
 }
 export const postJson = <T,>(path: string, body: unknown) =>
@@ -85,12 +109,19 @@ export const postJson = <T,>(path: string, body: unknown) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-export const postForm = (path: string, data: Record<string, string>) =>
-  api(path, {
+/** POST de formulaire (API compatible qBittorrent) ; lève une erreur si le serveur refuse. */
+export async function postForm(path: string, data: Record<string, string>) {
+  const r = await api(path, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(data).toString(),
   });
+  if (!r.ok) {
+    const text = (await r.text().catch(() => "")).trim();
+    throw new Error(text && text.length < 200 ? text : `Erreur HTTP ${r.status}`);
+  }
+  return r;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Torrent domain helpers                                                     */
@@ -173,6 +204,33 @@ export function useInterval(fn: () => void, ms: number | null, { background = fa
     }, ms);
     return () => clearInterval(id);
   }, [ms, background]);
+}
+
+type Flight<T> = { status: "stale" } | { status: "ok"; value: T } | { status: "error"; error: unknown };
+
+/**
+ * Sérialise des requêtes concurrentes vers une même ressource : chaque appel
+ * reçoit un numéro de séquence et seule la réponse la plus récente est
+ * « fraîche » (les réponses périmées sont signalées `stale` et à ignorer).
+ * Avec `skipIfBusy`, l’appel est abandonné tant qu’une requête est en vol
+ * (ticks de polling : les requêtes lentes ne s’empilent pas).
+ */
+export function useSingleFlight() {
+  const seq = useRef(0);
+  const busy = useRef(false);
+  return useCallback(async <T,>(task: () => Promise<T>, { skipIfBusy = false } = {}): Promise<Flight<T>> => {
+    if (skipIfBusy && busy.current) return { status: "stale" };
+    const id = ++seq.current;
+    busy.current = true;
+    try {
+      const value = await task();
+      return id === seq.current ? { status: "ok", value } : { status: "stale" };
+    } catch (error) {
+      return id === seq.current ? { status: "error", error } : { status: "stale" };
+    } finally {
+      if (id === seq.current) busy.current = false;
+    }
+  }, []);
 }
 
 export async function copyText(text: string) {

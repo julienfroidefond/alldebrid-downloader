@@ -5,14 +5,25 @@ use crate::model::{Torrent, TorrentState, now};
 use serde::Serialize;
 use std::path::PathBuf;
 
+/// Un point de la série statistique.
+///
+/// Agrégation par seau : tous les compteurs (et `speed`, `downloaded`) sont la
+/// moyenne arrondie des échantillons du seau. La moyenne étant linéaire, les
+/// étapes empilées restent cohérentes entre elles (`downloading + fetching`
+/// ≈ `active`), ce que ne garantissait pas un maximum pris colonne par colonne.
+/// Seul `speed_max` est un maximum.
 #[derive(Serialize, Clone, Debug)]
 pub struct StatsSample {
     pub ts: i64,
     pub speed: u64,
     pub downloaded: u64,
+    /// Torrents actifs : vers le disque + chez AllDebrid (sans la file
+    /// d'attente), même définition que `active` du tableau de bord.
     pub active: usize,
     pub total: usize,
     pub completed: usize,
+    /// Torrents en cours de téléchargement vers le disque.
+    pub downloading: usize,
     pub fetching: usize,
     pub queued: usize,
     pub errors: usize,
@@ -41,6 +52,18 @@ pub struct HistoryTotals {
     pub first_completed_on: Option<i64>,
 }
 
+/// Totaux de la période demandée, calculés en SQL sur toutes les entrées (la
+/// liste détaillée, elle, est plafonnée à `limit` entrées).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct HistoryPeriod {
+    pub count: u64,
+    pub bytes: u64,
+    /// Vrai si la liste détaillée ne contient pas toute la période.
+    pub truncated: bool,
+    /// Nombre maximal d'entrées détaillées renvoyées.
+    pub limit: u64,
+}
+
 impl HistoryEntry {
     fn from_torrent(t: &Torrent) -> Option<Self> {
         let completed_on = t.completion_on?;
@@ -66,6 +89,7 @@ pub struct SampleCounts {
     pub(crate) active: usize,
     pub(crate) total: usize,
     pub(crate) completed: usize,
+    pub(crate) downloading: usize,
     pub(crate) fetching: usize,
     pub(crate) queued: usize,
     pub(crate) errors: usize,
@@ -81,16 +105,15 @@ impl SampleCounts {
             match t.state {
                 TorrentState::Downloading => {
                     c.speed += t.dlspeed;
+                    c.downloading += 1;
                     c.active += 1;
                 }
                 TorrentState::Fetching => {
                     c.fetching += 1;
                     c.active += 1;
                 }
-                TorrentState::Queued => {
-                    c.queued += 1;
-                    c.active += 1;
-                }
+                // La file d'attente n'est pas « active » (cf. tableau de bord).
+                TorrentState::Queued => c.queued += 1,
                 TorrentState::Completed => c.completed += 1,
                 TorrentState::Error => c.errors += 1,
                 TorrentState::Paused => c.paused += 1,
@@ -155,8 +178,9 @@ impl StatsHistory {
         .await;
     }
 
-    /// Téléchargements terminés depuis `since` (plus récents d'abord) et totaux globaux.
-    pub async fn history(&self, since: i64) -> (Vec<HistoryEntry>, HistoryTotals) {
+    /// Téléchargements terminés depuis `since` (plus récents d'abord, liste
+    /// plafonnée), totaux globaux et totaux exacts de la période.
+    pub async fn history(&self, since: i64) -> (Vec<HistoryEntry>, HistoryTotals, HistoryPeriod) {
         let path = self.db_path.clone();
         tokio::task::spawn_blocking(move || crate::storage::load_history(&path, since))
             .await
@@ -205,9 +229,10 @@ mod tests {
             SampleCounts {
                 speed: 100,
                 downloaded: 15,
-                active: 3,
+                active: 2,
                 total: 6,
                 completed: 1,
+                downloading: 1,
                 fetching: 1,
                 queued: 1,
                 errors: 1,
@@ -240,8 +265,11 @@ mod tests {
             .record_completion(&torrent("x", TorrentState::Downloading))
             .await;
 
-        let (items, totals) = stats.history(now() - 3600).await;
+        let (items, totals, period) = stats.history(now() - 3600).await;
         assert_eq!(items.len(), 1);
+        assert_eq!(period.count, 1);
+        assert_eq!(period.bytes, 4096);
+        assert!(!period.truncated);
         assert_eq!(items[0].category, "tv");
         assert_eq!(items[0].size, 4096, "repli sur total_size");
         assert_eq!(items[0].files, 1);
@@ -249,9 +277,10 @@ mod tests {
         assert_eq!(totals.bytes, 4096);
 
         // Hors fenêtre : absent de la liste mais compté dans les totaux.
-        let (items, totals) = stats.history(now() + 10).await;
+        let (items, totals, period) = stats.history(now() + 10).await;
         assert!(items.is_empty());
         assert_eq!(totals.count, 1);
+        assert_eq!(period.count, 0);
     }
 
     #[tokio::test]
@@ -264,7 +293,7 @@ mod tests {
         running.completion_on = Some(now() - 10);
         stats.backfill_history([&done, &running]);
         stats.backfill_history([&done]);
-        let (items, totals) = stats.history(0).await;
+        let (items, totals, _) = stats.history(0).await;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].hash, "a");
         assert_eq!(totals.count, 1);
@@ -284,6 +313,7 @@ mod tests {
         assert_eq!(samples[0].speed, 500);
         assert_eq!(samples[0].speed_max, 500);
         assert_eq!(samples[0].active, 1);
+        assert_eq!(samples[0].downloading, 1);
         assert!(stats.samples(now() + 60, 10).await.is_empty());
     }
 }

@@ -22,7 +22,8 @@ const median = (xs: number[]) => {
 export function StatsView({ onError }: { onError: (e: unknown) => void }) {
   const [range, setRange] = useState<number>(() => Number(localStorage.getItem("ad-stats-range")) || 604_800);
   const [data, setData] = useState<Statistics | null>(null);
-  const [previous, setPrevious] = useState<HistoryEntry[] | null>(null);
+  /** Totaux de la période précédente (de même durée), pour les variations. */
+  const [previous, setPrevious] = useState<{ count: number; bytes: number } | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -36,8 +37,16 @@ export function StatsView({ onError }: { onError: (e: unknown) => void }) {
       .then(([cur, wide]) => {
         if (cancelled) return;
         setData(cur);
-        const cutoff = Date.now() / 1000 - range;
-        setPrevious(wide && range * 2 <= 31_536_000 ? wide.history.filter((h) => h.completed_on < cutoff) : null);
+        // Totaux SQL exacts : période double moins période courante (la liste
+        // détaillée, plafonnée, ne s’y prête pas).
+        setPrevious(
+          wide?.period && cur.period && range * 2 <= 31_536_000
+            ? {
+                count: Math.max(0, wide.period.count - cur.period.count),
+                bytes: Math.max(0, wide.period.bytes - cur.period.bytes),
+              }
+            : null,
+        );
       })
       .catch(onError)
       .finally(() => !cancelled && setLoading(false));
@@ -49,15 +58,16 @@ export function StatsView({ onError }: { onError: (e: unknown) => void }) {
   const derived = useMemo(() => {
     if (!data) return null;
     const h = data.history;
-    const bytes = h.reduce((s, x) => s + x.size, 0);
+    // Totaux de la période calculés côté serveur sur toutes les entrées.
+    const bytes = data.period?.bytes ?? h.reduce((s, x) => s + x.size, 0);
+    const count = data.period?.count ?? h.length;
     const activeSamples = data.samples.filter((s) => s.speed > 0);
     const avgSpeed = activeSamples.length ? activeSamples.reduce((s, x) => s + x.speed, 0) / activeSamples.length : 0;
     const peak = data.samples.reduce((m, s) => Math.max(m, s.speed_max || s.speed), 0);
     const endToEnd = median(h.filter((x) => x.added_on > 0).map((x) => x.completed_on - x.added_on).filter((x) => x >= 0));
     const cloud = median(h.filter((x) => x.ready_on && x.added_on).map((x) => x.ready_on! - x.added_on).filter((x) => x >= 0));
     const local = median(h.filter((x) => x.ready_on).map((x) => x.completed_on - x.ready_on!).filter((x) => x >= 0));
-    const prevBytes = previous?.reduce((s, x) => s + x.size, 0);
-    return { bytes, avgSpeed, peak, endToEnd, cloud, local, prevBytes, prevCount: previous?.length };
+    return { bytes, count, avgSpeed, peak, endToEnd, cloud, local, prevBytes: previous?.bytes, prevCount: previous?.count };
   }, [data, previous]);
 
   return (
@@ -80,8 +90,8 @@ export function StatsView({ onError }: { onError: (e: unknown) => void }) {
             />
             <Kpi
               label="Téléchargements terminés"
-              value={fmtNumber(data.history.length)}
-              delta={derived.prevCount !== undefined ? [data.history.length, derived.prevCount] : undefined}
+              value={fmtNumber(derived.count)}
+              delta={derived.prevCount !== undefined ? [derived.count, derived.prevCount] : undefined}
               hint={data.totals.count ? `${fmtNumber(data.totals.count)} au total` : undefined}
             />
             <Kpi
@@ -96,13 +106,20 @@ export function StatsView({ onError }: { onError: (e: unknown) => void }) {
             />
           </div>
 
+          {data.period?.truncated && (
+            <p className="hint">
+              Période très chargée : les totaux portent sur les {fmtNumber(data.period.count)} téléchargements terminés, mais les
+              graphiques détaillés ne reprennent que les {fmtNumber(data.period.limit)} plus récents.
+            </p>
+          )}
+
           <div className="stats-grid">
             <Card title="Volume récupéré" className="span-2">
               <VolumeBars history={data.history} range={range} />
             </Card>
 
-            <Card title="Où passe le temps" subtitle="Durées médianes par étape">
-              <PhaseSplit cloud={derived.cloud} local={derived.local} />
+            <Card title="Où passe le temps" subtitle="Médiane de chaque étape, calculée séparément">
+              <PhaseSplit cloud={derived.cloud} local={derived.local} endToEnd={derived.endToEnd} />
             </Card>
 
             <Card title="Débit" className="span-2" subtitle={range > 2_592_000 ? "Les 30 derniers jours (rétention de l’échantillonnage)" : undefined}>
@@ -117,7 +134,7 @@ export function StatsView({ onError }: { onError: (e: unknown) => void }) {
               <Categories history={data.history} />
             </Card>
 
-            <Card title="File d’attente" className="span-2" subtitle="Nombre de téléchargements par étape">
+            <Card title="File d’attente" className="span-2" subtitle="Nombre moyen de téléchargements par étape">
               <TimeChart
                 stacked
                 samples={data.samples}
@@ -200,15 +217,17 @@ function VolumeBars({ history, range }: { history: HistoryEntry[]; range: number
   const [hover, setHover] = useState<number | null>(null);
   const buckets = useMemo(() => {
     const now = new Date();
+    const since = new Date(now.getTime() - range * 1000);
     const out: { start: number; label: string; long: string; bytes: number; count: number }[] = [];
+    // Les seaux partent de celui qui contient le début de la période (premier
+    // seau éventuellement partiel) : toute la période est couverte.
     if (range <= 86_400) {
-      for (let i = 23; i >= 0; i--) {
-        const d = new Date(now);
-        d.setMinutes(0, 0, 0);
-        d.setHours(d.getHours() - i);
+      const d = new Date(since);
+      d.setMinutes(0, 0, 0);
+      for (; d <= now; d.setHours(d.getHours() + 1)) {
         out.push({
           start: d.getTime() / 1000,
-          label: i % 6 === 0 ? `${d.getHours()} h` : "",
+          label: d.getHours() % 6 === 0 ? `${d.getHours()} h` : "",
           long: `${d.getHours()} h – ${d.getHours() + 1} h`,
           bytes: 0,
           count: 0,
@@ -216,22 +235,23 @@ function VolumeBars({ history, range }: { history: HistoryEntry[]; range: number
       }
     } else if (range <= 2_592_000) {
       const days = Math.round(range / 86_400);
-      for (let i = days - 1; i >= 0; i--) {
-        const d = new Date(now);
-        d.setHours(0, 0, 0, 0);
-        d.setDate(d.getDate() - i);
-        const every = days > 10 ? 5 : 1;
+      const every = days > 10 ? 5 : 1;
+      const d = new Date(since);
+      d.setHours(0, 0, 0, 0);
+      const list: Date[] = [];
+      for (; d <= now; d.setDate(d.getDate() + 1)) list.push(new Date(d));
+      list.forEach((day, idx) => {
+        const fromEnd = list.length - 1 - idx;
         out.push({
-          start: d.getTime() / 1000,
-          label: i % every === 0 ? d.toLocaleDateString("fr-FR", days > 10 ? { day: "numeric", month: "short" } : { weekday: "short" }) : "",
-          long: d.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }),
+          start: day.getTime() / 1000,
+          label: fromEnd % every === 0 ? day.toLocaleDateString("fr-FR", days > 10 ? { day: "numeric", month: "short" } : { weekday: "short" }) : "",
+          long: day.toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }),
           bytes: 0,
           count: 0,
         });
-      }
+      });
     } else {
-      for (let i = 11; i >= 0; i--) {
-        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      for (let d = new Date(since.getFullYear(), since.getMonth(), 1); d <= now; d = new Date(d.getFullYear(), d.getMonth() + 1, 1)) {
         out.push({
           start: d.getTime() / 1000,
           label: d.toLocaleDateString("fr-FR", { month: "short" }),
@@ -297,7 +317,7 @@ function VolumeBars({ history, range }: { history: HistoryEntry[]; range: number
   );
 }
 
-function PhaseSplit({ cloud, local }: { cloud: number | null; local: number | null }) {
+function PhaseSplit({ cloud, local, endToEnd }: { cloud: number | null; local: number | null; endToEnd: number | null }) {
   if (cloud == null && local == null)
     return (
       <Empty icon="clock" title="Pas encore de mesure">
@@ -309,11 +329,12 @@ function PhaseSplit({ cloud, local }: { cloud: number | null; local: number | nu
   const total = Math.max(1, c + l);
   return (
     <div className="phase-split">
+      {/* Les médianes ne s’additionnent pas : le délai global est la médiane de bout en bout. */}
       <div className="phase-total">
-        <strong>{fmtDuration(c + l)}</strong>
-        <span className="muted">au total, en médiane</span>
+        <strong>{fmtDuration(endToEnd)}</strong>
+        <span className="muted">de bout en bout, en médiane</span>
       </div>
-      <div className="phase-bar">
+      <div className="phase-bar" title="Proportions entre les médianes des deux étapes">
         <motion.span className="phase-cloud" initial={{ flexGrow: 0 }} animate={{ flexGrow: c / total }} transition={softSpring} />
         <motion.span className="phase-local" initial={{ flexGrow: 0 }} animate={{ flexGrow: l / total }} transition={softSpring} />
       </div>
@@ -326,7 +347,7 @@ function PhaseSplit({ cloud, local }: { cloud: number | null; local: number | nu
         </div>
         <div className="phase-local">
           <dt>
-            <Icon name="download" /> Transfert vers le disque
+            <Icon name="download" /> Vers le disque (inclut l’attente de créneau)
           </dt>
           <dd>{fmtDuration(local)}</dd>
         </div>
@@ -335,7 +356,7 @@ function PhaseSplit({ cloud, local }: { cloud: number | null; local: number | nu
         {c > l * 2
           ? "AllDebrid est l’étape la plus lente : les torrents peu partagés y attendent des sources."
           : l > c * 2
-            ? "Le transfert local domine : augmentez les fichiers en parallèle si votre connexion le permet."
+            ? "L’étape locale domine, attente d’un créneau comprise : augmentez les torrents simultanés ou les fichiers en parallèle si votre connexion le permet."
             : "Les deux étapes sont équilibrées."}
       </p>
     </div>
@@ -442,11 +463,11 @@ function Recent({ history }: { history: HistoryEntry[] }) {
 /* Time chart with crosshair                                                   */
 /* -------------------------------------------------------------------------- */
 
-type SeriesKey = keyof StatsPoint | "downloading";
+type SeriesKey = keyof StatsPoint;
 type Series = { key: SeriesKey; label: string; color: string; format?: (v: number) => string };
 
-const valueOf = (s: StatsPoint, key: SeriesKey) =>
-  key === "downloading" ? Math.max(0, s.active - s.fetching - s.queued) : Number(s[key as keyof StatsPoint]) || 0;
+/** Valeur d’une série : chaque compteur est lu tel quel (moyenne du seau côté serveur). */
+const valueOf = (s: StatsPoint, key: SeriesKey) => Number(s[key]) || 0;
 
 function TimeChart({
   samples,

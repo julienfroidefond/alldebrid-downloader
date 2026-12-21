@@ -118,14 +118,21 @@ export type Settings = {
   alldebrid_user_error: string | null;
 };
 
+/**
+ * Point de la série statistique. Côté serveur, chaque compteur est la moyenne
+ * arrondie des échantillons du seau ; seul `speed_max` est un maximum.
+ */
 export type StatsPoint = {
   ts: number;
   speed: number;
   speed_max: number;
   downloaded: number;
+  /** Vers le disque + chez AllDebrid (sans la file), comme sur le tableau de bord. */
   active: number;
   total: number;
   completed: number;
+  /** Téléchargements vers le disque. */
+  downloading: number;
   fetching: number;
   queued: number;
   errors: number;
@@ -148,7 +155,13 @@ export type Statistics = {
   bucket: number;
   samples: StatsPoint[];
   history: HistoryEntry[];
+  /** Totaux globaux (toutes périodes confondues). */
   totals: { count: number; bytes: number; first_completed_on: number | null };
+  /**
+   * Totaux exacts de la période (calculés en SQL). `history` est plafonné à
+   * `limit` entrées : `truncated` indique qu’il ne couvre pas toute la période.
+   */
+  period: { count: number; bytes: number; truncated: boolean; limit: number };
 };
 
 export type Notify = (message: string, tone?: "success" | "error" | "info") => void;

@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { AdUser, Category, Notify, Settings } from "../types";
-import { copyText, fmtDuration, fmtNumber, postJson, useInterval } from "../lib";
+import { api, copyText, fmtDuration, fmtNumber, json, postJson, useInterval } from "../lib";
 import { Icon } from "./Icon";
 import { Switch, Stepper, softSpring, spring } from "./ui";
 
@@ -35,6 +35,26 @@ const fromSettings = (s: Settings): Form => ({
 
 const RETRY_STEPS = [900, 1800, 3600, 6 * 3600, 24 * 3600];
 
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const formKeys = (f: Form) => Object.keys(f) as (keyof Form)[];
+const cleanCategories = (cats: Category[]) => cats.filter((c) => c.name.trim());
+
+/**
+ * Applique les modifications de catégories faites dans le formulaire (par
+ * rapport à `initial`) sur la liste la plus récente du serveur (`fresh`) : les
+ * catégories créées entre-temps (Sonarr, Radarr…) sont conservées.
+ */
+function mergeCategories(initial: Category[], edited: Category[], fresh: Category[]): Category[] {
+  const kept = cleanCategories(edited);
+  const editedNames = new Set(kept.map((c) => c.name.trim()));
+  // Supprimées (ou renommées) dans le formulaire.
+  const removed = new Set(initial.map((c) => c.name).filter((n) => !editedNames.has(n)));
+  // Ajoutées ou modifiées dans le formulaire.
+  const changed = kept.filter((c) => !initial.some((i) => i.name === c.name.trim() && i.save_path === c.save_path));
+  const out = fresh.filter((c) => !removed.has(c.name) && !changed.some((x) => x.name.trim() === c.name));
+  return [...out, ...changed];
+}
+
 export function SettingsView({
   settings,
   onSaved,
@@ -46,32 +66,89 @@ export function SettingsView({
   reload: () => void;
   onToast: Notify;
 }) {
-  const initial = useMemo(() => fromSettings(settings), [settings]);
+  const [initial, setInitial] = useState<Form>(() => fromSettings(settings));
   const [form, setForm] = useState<Form>(initial);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => setForm(initial), [initial]);
+  // Valeurs envoyées lors du dernier enregistrement réussi : elles prennent la
+  // valeur normalisée renvoyée par le serveur.
+  const sent = useRef<Partial<Form>>({});
 
-  const dirty = JSON.stringify(form) !== JSON.stringify(initial) || password.length > 0;
+  // Nouveaux réglages (rechargement, « Tester », liaison PIN, enregistrement) :
+  // seuls les champs que l’utilisateur n’a pas modifiés prennent la nouvelle
+  // valeur ; la saisie en cours est conservée.
+  const lastInitial = useRef(initial);
+  useEffect(() => {
+    const next = fromSettings(settings);
+    const prev = lastInitial.current;
+    lastInitial.current = next;
+    setInitial(next);
+    setForm((f) => {
+      const merged = { ...f };
+      for (const k of formKeys(next)) {
+        const wasSent = k in sent.current && same(f[k], sent.current[k]);
+        if (same(f[k], prev[k]) || wasSent) (merged as any)[k] = next[k];
+      }
+      // Catégories en cours d’édition : on rejoue les modifications sur la
+      // nouvelle liste, sinon une catégorie créée entre-temps (Sonarr…) serait
+      // vue comme supprimée par l’utilisateur.
+      if (!same(f.categories, prev.categories) && !("categories" in sent.current && same(f.categories, sent.current.categories))) {
+        merged.categories = [
+          ...mergeCategories(prev.categories, f.categories, next.categories),
+          ...f.categories.filter((c) => !c.name.trim()),
+        ];
+      }
+      return merged;
+    });
+    sent.current = {};
+  }, [settings]);
+
+  const changedKeys = formKeys(form).filter((k) => !same(form[k], initial[k]));
+  const dirty = changedKeys.length > 0 || password.length > 0;
   const set = <K extends keyof Form>(k: K, v: Form[K]) => setForm((f) => ({ ...f, [k]: v }));
 
-  async function save(extra: Record<string, unknown> = {}, message = "Réglages enregistrés") {
+  /** Envoie un patch partiel (champ absent = inchangé côté serveur). */
+  async function post(payload: Record<string, unknown>, message: string) {
     setBusy(true);
     try {
-      const next = await postJson<Settings>("/api/ui/settings", {
-        ...form,
-        categories: form.categories.filter((c) => c.name.trim()),
-        ...(password ? { web_password: password } : {}),
-        ...extra,
-      });
-      setPassword("");
+      const next = await postJson<Settings>("/api/ui/settings", payload);
       onSaved(next);
       onToast(message);
+      return true;
     } catch (e: any) {
+      // La saisie est conservée : l’utilisateur peut corriger et réessayer.
       onToast(e.message || "Enregistrement impossible", "error");
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  /** N’envoie que les champs modifiés. */
+  async function save() {
+    const patch: Record<string, unknown> = {};
+    for (const k of changedKeys) patch[k] = form[k];
+    if (changedKeys.includes("categories")) {
+      // Relecture juste avant l’envoi : la liste est remplacée en bloc côté
+      // serveur, on fusionne donc nos modifications avec la version courante.
+      try {
+        const fresh = await json<Settings>("/api/ui/settings");
+        patch.categories = mergeCategories(initial.categories, form.categories, fresh.categories);
+      } catch (e: any) {
+        onToast(e.message || "Enregistrement impossible", "error");
+        return;
+      }
+    }
+    sent.current = Object.fromEntries(changedKeys.map((k) => [k, form[k]])) as Partial<Form>;
+    const ok = await post(
+      {
+        ...patch,
+        ...(password ? { web_password: password } : {}),
+      },
+      "Réglages enregistrés",
+    );
+    if (ok) setPassword("");
+    else sent.current = {};
   }
 
   return (
@@ -81,7 +158,7 @@ export function SettingsView({
       </header>
 
       <div className="settings">
-        <Account settings={settings} onToast={onToast} reload={reload} onSaveToken={(token) => save({ alldebrid_token: token }, "Jeton enregistré")} onUnlink={() => save({ clear_alldebrid_token: true }, "Compte AllDebrid délié")} />
+        <Account settings={settings} onToast={onToast} reload={reload} onSaveToken={(token) => post({ alldebrid_token: token }, "Jeton enregistré")} onUnlink={() => post({ clear_alldebrid_token: true }, "Compte AllDebrid délié")} />
 
         <Section icon="download" title="Téléchargements" subtitle="Où et à quel rythme les fichiers arrivent sur le disque.">
           <div className="field">
@@ -298,32 +375,67 @@ function Extensions({ value, onChange }: { value: string[]; onChange: (v: string
 type Pin = { pin: string; user_url: string; expires_in: number; started: number };
 
 /**
- * While `pin` is set, polls AllDebrid every 3 s (also when the tab is hidden: the
- * code is validated on alldebrid.com, usually in another tab) and ticks a clock
- * every second. Polling stops once `pin` is cleared: on activation or error
- * (through `clear`), on cancel, or on unmount. Returns the seconds left.
+ * Tant que `pin` est défini, interroge AllDebrid toutes les 3 s (y compris
+ * onglet masqué : le code est validé sur alldebrid.com, souvent dans un autre
+ * onglet) et fait avancer une horloge chaque seconde. Le suivi s’arrête à la
+ * liaison, sur une erreur définitive (`pending: false` : code expiré ou
+ * refusé, jeton absent…), à l’expiration locale, à l’annulation ou au
+ * démontage. Les erreurs passagères (réseau, maintenance) n’interrompent pas
+ * le suivi. Retourne les secondes restantes.
  */
 function usePinPolling(pin: Pin | null, clear: () => void, onToast: Notify, reload: () => void) {
   const [now, setNow] = useState(Date.now());
+  const inFlight = useRef(false);
+  const remaining = pin ? Math.max(0, pin.expires_in - (now - pin.started) / 1000) : 0;
   useInterval(() => setNow(Date.now()), pin ? 1000 : null, { background: true });
+  useEffect(() => {
+    if (pin && remaining <= 0) {
+      clear();
+      onToast("Code expiré : demandez-en un nouveau", "error");
+    }
+  }, [pin, remaining <= 0]);
   useInterval(
     async () => {
+      if (inFlight.current) return;
+      inFlight.current = true;
       try {
-        const r = await postJson<{ ok: boolean; activated?: boolean; error?: string }>("/api/ui/alldebrid/pin/check", {});
-        if (r.activated) {
-          clear();
-          onToast("Compte AllDebrid lié");
-          reload();
+        const r = await api("/api/ui/alldebrid/pin/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data: { ok?: boolean; activated?: boolean; pending?: boolean; error?: string } = await r
+          .json()
+          .catch(() => ({}));
+        if (r.ok && data.ok) {
+          if (data.activated) {
+            clear();
+            onToast("Compte AllDebrid lié");
+            reload();
+          }
+          return;
         }
+        // Échec définitif : code expiré/refusé, ou validé sans jeton enregistré.
+        if (data.pending === false || data.activated) {
+          clear();
+          onToast(data.error || "Liaison impossible", "error");
+          if (data.activated) reload();
+        }
+        // Sinon : erreur passagère, nouvel essai au prochain tick.
       } catch (e: any) {
-        clear();
-        onToast(e.message || "Code expiré", "error");
+        if (e?.message === "SESSION") {
+          clear();
+          onToast("Session expirée : reconnectez-vous", "error");
+        }
+        // Erreur réseau : passagère, on continue.
+      } finally {
+        inFlight.current = false;
       }
     },
     pin ? 3000 : null,
     { background: true },
   );
-  return pin ? Math.max(0, pin.expires_in - (now - pin.started) / 1000) : 0;
+  return remaining;
 }
 
 function Account({
@@ -336,8 +448,8 @@ function Account({
   settings: Settings;
   onToast: Notify;
   reload: () => void;
-  onSaveToken: (t: string) => Promise<void>;
-  onUnlink: () => Promise<void>;
+  onSaveToken: (t: string) => Promise<boolean>;
+  onUnlink: () => Promise<boolean>;
 }) {
   const [testing, setTesting] = useState(false);
   const [pin, setPin] = useState<Pin | null>(null);
@@ -465,7 +577,8 @@ function Account({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!token.trim()) return;
-              await onSaveToken(token.trim());
+              // En cas d’échec, le jeton saisi reste dans le champ.
+              if (!(await onSaveToken(token.trim()))) return;
               setToken("");
               setManual(false);
             }}
