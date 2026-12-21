@@ -1,5 +1,5 @@
 use crate::alldebrid::AdUserInfo;
-use crate::auth::{cookie_value, is_authenticated};
+use crate::auth::{ClientIp, cookie_value, is_authenticated, verify_current_password};
 use crate::config::{ConfigError, ConfigPatch, TokenChange, TokenUpdate};
 use crate::manager::refresh_alldebrid_user;
 use crate::model::{Availability, Phase, Torrent, TorrentState, now};
@@ -14,8 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
-    let authed = is_authenticated(&state, &headers).await;
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+) -> Json<Value> {
+    // Un Basic invalide compte comme un échec de connexion (même limitation que
+    // `/auth/login`) ; verrouillé, il répond simplement « non authentifié ».
+    let authed = is_authenticated(&state, &headers, &ip).await;
     let username = if authed {
         Some(state.config.read(|c| c.web_username.clone()).await)
     } else {
@@ -249,6 +255,8 @@ pub struct SettingsView {
     listen_port: u16,
     web_username: String,
     web_password_set: bool,
+    /// Identifiants fournis par l'environnement : non modifiables depuis l'UI.
+    credentials_managed_by_env: bool,
     alldebrid_token_set: bool,
     alldebrid_token_hint: String,
     default_save_path: String,
@@ -298,6 +306,7 @@ async fn build_settings(state: &Arc<AppState>) -> SettingsView {
         listen_port: cfg.listen_port,
         web_username: cfg.web_username,
         web_password_set,
+        credentials_managed_by_env: state.config.credentials_locked(),
         alldebrid_token_set: !token.is_empty(),
         alldebrid_token_hint: hint,
         default_save_path: cfg.default_save_path,
@@ -335,6 +344,8 @@ pub struct UpdateSettings {
     clear_alldebrid_token: Option<bool>,
     web_username: Option<String>,
     web_password: Option<String>,
+    /// Mot de passe actuel, exigé pour définir un nouveau mot de passe.
+    current_password: Option<String>,
     default_save_path: Option<String>,
     categories: Option<Vec<CategoryInput>>,
     max_concurrent_downloads: Option<usize>,
@@ -353,18 +364,21 @@ pub struct UpdateSettings {
 /// (4xx) ou incident serveur (5xx).
 fn config_error_status(e: &ConfigError) -> StatusCode {
     match e {
+        ConfigError::CredentialsLocked => StatusCode::CONFLICT,
+        e if e.is_validation() => StatusCode::BAD_REQUEST,
         ConfigError::MissingCategory => StatusCode::BAD_REQUEST,
-        ConfigError::PasswordHash(_) | ConfigError::Persist(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
 /// Réponse d'erreur `{ok: false, error}` pour un échec d'écriture de la configuration.
 fn config_error_response(e: &ConfigError) -> Response {
-    (
-        config_error_status(e),
-        Json(json!({"ok": false, "error": e.to_string()})),
-    )
-        .into_response()
+    settings_error(config_error_status(e), e.to_string())
+}
+
+/// Réponse d'erreur `{ok: false, error}` des réglages.
+fn settings_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"ok": false, "error": message.into()}))).into_response()
 }
 
 /// Champs absents = inchangés. En cas d'échec (validation, persistance), rien
@@ -374,6 +388,8 @@ pub async fn settings_update(
     headers: HeaderMap,
     Json(upd): Json<UpdateSettings>,
 ) -> Response {
+    // Pas de 401/403 ici : l'interface les interprète comme une session expirée.
+    let new_password = upd.web_password.as_deref().is_some_and(|p| !p.is_empty());
     let alldebrid_token = if upd.clear_alldebrid_token == Some(true) {
         Some(TokenUpdate::Clear)
     } else {
@@ -398,6 +414,32 @@ pub async fn settings_update(
         listen_addr: upd.listen_addr,
         listen_port: upd.listen_port,
     };
+    if state.config.patch_touches_locked_credentials(&patch).await {
+        state.log(
+            "WARN",
+            "Modification des identifiants refusée : ils sont gérés par l'environnement",
+        );
+        return settings_error(
+            StatusCode::CONFLICT,
+            crate::config::ConfigError::CredentialsLocked.to_string(),
+        );
+    }
+    if new_password {
+        let current = upd.current_password.unwrap_or_default();
+        if current.is_empty() {
+            return settings_error(
+                StatusCode::BAD_REQUEST,
+                "Indiquez le mot de passe actuel pour en définir un nouveau",
+            );
+        }
+        if !verify_current_password(&state, &current).await {
+            state.log(
+                "WARN",
+                "Changement de mot de passe refusé : mot de passe actuel incorrect",
+            );
+            return settings_error(StatusCode::BAD_REQUEST, "Mot de passe actuel incorrect");
+        }
+    }
     match state.config.apply(patch).await {
         Ok(changes) => {
             if changes.credentials_changed {
@@ -424,10 +466,12 @@ pub async fn settings_update(
             }
         }
         Err(e) => {
-            state.log(
-                "ERROR",
-                format!("Enregistrement des réglages impossible : {e}"),
-            );
+            if !e.is_validation() {
+                state.log(
+                    "ERROR",
+                    format!("Enregistrement des réglages impossible : {e}"),
+                );
+            }
             return config_error_response(&e);
         }
     }
@@ -1170,9 +1214,11 @@ mod tests {
         );
 
         // Suppression du jeton, mot de passe et valeurs ignorées
+        let new_password = format!("{}-nouveau", test_password());
         let payload = json!({
             "clear_alldebrid_token": true,
-            "web_password": "secret",
+            "web_password": new_password,
+            "current_password": test_password(),
             "listen_addr": "   ",
             "listen_port": 0
         });
@@ -1191,11 +1237,11 @@ mod tests {
             let cfg = app.state.config.get().await;
             assert!(cfg.alldebrid_token.is_empty());
             assert!(cfg.web_password.is_empty());
-            assert!(cfg.verify_web_password("secret"));
+            assert!(cfg.verify_web_password(&new_password));
             assert!(!cfg.verify_web_password(test_password()));
         }
         let raw_config = std::fs::read_to_string(app.dir.child("config.json")).unwrap();
-        assert!(!raw_config.contains("secret"));
+        assert!(!raw_config.contains(&new_password));
         assert!(raw_config.contains("$argon2"));
     }
 
@@ -1207,6 +1253,7 @@ mod tests {
         let current_cookie = app.session_cookie().await;
         let other_cookie = app.session_cookie().await;
         assert_ne!(current_cookie, other_cookie);
+        let new_password = format!("{}-nouveau", test_password());
         // Avant changement : les deux sessions sont valides.
         assert_eq!(
             send(&router, get_req("/api/ui/me", Some(&other_cookie)))
@@ -1220,7 +1267,7 @@ mod tests {
             post_json(
                 "/api/ui/settings",
                 Some(&current_cookie),
-                &json!({"web_password": "nouveau-mot-de-passe"}),
+                &json!({"web_password": new_password, "current_password": test_password()}),
             ),
         )
         .await;
@@ -1253,11 +1300,140 @@ mod tests {
             post_form(
                 "/api/v2/auth/login",
                 None,
-                &[("username", "admin"), ("password", "nouveau-mot-de-passe")],
+                &[("username", "admin"), ("password", new_password.as_str())],
             ),
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn password_change_requires_current_password_and_min_length() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let new_password = format!("{}-nouveau", test_password());
+        let wrong = format!("{}-faux", test_password());
+        let short: String = "z".repeat(crate::config::MIN_PASSWORD_LEN - 1);
+
+        let cases = [
+            (json!({"web_password": new_password}), "mot de passe actuel"),
+            (
+                json!({"web_password": new_password, "current_password": wrong}),
+                "Mot de passe actuel incorrect",
+            ),
+            (
+                json!({"web_password": short, "current_password": test_password()}),
+                "au moins",
+            ),
+        ];
+        for (payload, expected) in cases {
+            let resp = send(
+                &router,
+                post_json("/api/ui/settings", Some(&cookie), &payload),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{payload}");
+            let v = body_json(resp).await;
+            assert!(v["error"].as_str().unwrap().contains(expected), "{v}");
+        }
+        assert!(
+            app.state
+                .config
+                .read(|c| c.verify_web_password(test_password()))
+                .await
+        );
+
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"web_password": new_password, "current_password": test_password()}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            app.state
+                .config
+                .read(|c| c.verify_web_password(&new_password))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credentials_managed_by_env_are_locked_in_settings() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await["credentials_managed_by_env"], false);
+
+        app.state.config.set_credentials_locked(true);
+        let resp = send(&router, get_req("/api/ui/settings", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await["credentials_managed_by_env"], true);
+
+        let new_password = format!("{}-nouveau", test_password());
+        for payload in [
+            json!({"web_username": "root"}),
+            json!({"web_password": new_password, "current_password": test_password()}),
+        ] {
+            let resp = send(
+                &router,
+                post_json("/api/ui/settings", Some(&cookie), &payload),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let v = body_json(resp).await;
+            assert!(v["error"].as_str().unwrap().contains("AD_ADMIN_USERNAME"));
+        }
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.web_username, "admin");
+        assert!(cfg.verify_web_password(test_password()));
+
+        // Le formulaire complet (identifiant inchangé, sans mot de passe) passe.
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"web_username": "admin", "exclude_samples": true}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["exclude_samples"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_listen_addr_is_rejected_with_clear_error() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let resp = send(
+            &router,
+            post_json(
+                "/api/ui/settings",
+                Some(&cookie),
+                &json!({"listen_addr": "mon-serveur", "listen_port": 4000}),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(resp).await;
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("Adresse d'écoute invalide")
+        );
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.listen_addr, "127.0.0.1");
+        assert_eq!(cfg.listen_port, crate::config::DEFAULT_LISTEN_PORT);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

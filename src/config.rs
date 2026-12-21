@@ -45,6 +45,17 @@ pub const DOWNLOAD_PARALLELISM: RangeInclusive<usize> = 1..=8;
 pub const AD_POLL_INTERVAL_SECS: RangeInclusive<u64> = 1..=60;
 pub const AUTO_RETRY_INTERVAL_SECS: RangeInclusive<u64> = 60..=7 * 24 * 3600;
 pub const DEFAULT_LISTEN_PORT: u16 = 3000;
+/// Adresse d'écoute par défaut (locale : rien n'est exposé sans action explicite).
+pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1";
+/// Longueur minimale d'un nouveau mot de passe web (cohérent avec l'avertissement
+/// émis au démarrage pour `AD_ADMIN_PASSWORD`).
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Vrai si l'adresse d'écoute est une adresse IP littérale (v4 ou v6) :
+/// toute autre valeur empêcherait le serveur de redémarrer.
+pub fn is_valid_listen_addr(addr: &str) -> bool {
+    addr.trim().parse::<std::net::IpAddr>().is_ok()
+}
 
 /// Modification du jeton AllDebrid demandée par un appelant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +104,9 @@ pub struct ConfigChanges {
     pub changed: bool,
     /// Identifiant ou mot de passe web modifié.
     pub credentials_changed: bool,
+    /// Un changement d'identifiants a été ignoré car ils sont gérés par
+    /// l'environnement (`AD_ADMIN_*`).
+    pub credentials_locked_ignored: bool,
     pub token: Option<TokenChange>,
 }
 
@@ -101,6 +115,25 @@ pub enum ConfigError {
     PasswordHash(String),
     Persist(String),
     MissingCategory,
+    /// Nouveau mot de passe plus court que `MIN_PASSWORD_LEN`.
+    PasswordTooShort,
+    /// Adresse d'écoute qui n'est pas une adresse IP.
+    InvalidListenAddr(String),
+    /// Identifiants gérés par l'environnement : non modifiables à chaud.
+    CredentialsLocked,
+}
+
+impl ConfigError {
+    /// Erreur due à une valeur invalide fournie par l'appelant (et non à une
+    /// défaillance interne) : à renvoyer au client avec un statut 4xx.
+    pub fn is_validation(&self) -> bool {
+        matches!(
+            self,
+            ConfigError::PasswordTooShort
+                | ConfigError::InvalidListenAddr(_)
+                | ConfigError::CredentialsLocked
+        )
+    }
 }
 
 impl std::fmt::Display for ConfigError {
@@ -109,6 +142,18 @@ impl std::fmt::Display for ConfigError {
             ConfigError::PasswordHash(e) => write!(f, "Hachage du mot de passe impossible : {e}"),
             ConfigError::Persist(e) => write!(f, "Sauvegarde de la configuration impossible: {e}"),
             ConfigError::MissingCategory => write!(f, "Missing category"),
+            ConfigError::PasswordTooShort => write!(
+                f,
+                "Le mot de passe doit contenir au moins {MIN_PASSWORD_LEN} caractères"
+            ),
+            ConfigError::InvalidListenAddr(a) => write!(
+                f,
+                "Adresse d'écoute invalide « {a} » : indiquez une adresse IP (ex. 127.0.0.1 ou 0.0.0.0)"
+            ),
+            ConfigError::CredentialsLocked => write!(
+                f,
+                "Identifiants gérés par l'environnement (AD_ADMIN_USERNAME / AD_ADMIN_PASSWORD) : modifiez-les dans la configuration du serveur puis redémarrez"
+            ),
         }
     }
 }
@@ -154,7 +199,10 @@ pub struct AdminBootstrap {
 /// Initialise les identifiants administrateur au démarrage.
 ///
 /// `AD_ADMIN_USERNAME` et `AD_ADMIN_PASSWORD` (ou `AD_ADMIN_PASSWORD_FILE`)
-/// sont obligatoires à chaque démarrage et constituent la source de vérité.
+/// sont obligatoires à chaque démarrage et constituent la source de vérité :
+/// ils écrasent à chaque démarrage les identifiants persistés (`changed` indique
+/// qu'ils différaient, l'appelant révoque alors toutes les sessions) et
+/// verrouillent leur modification via l'UI et l'API qBittorrent (`used_env`).
 /// La configuration persistée ne peut jamais servir de compte de secours.
 pub fn bootstrap_admin_credentials(
     config: &mut Config,
@@ -350,9 +398,25 @@ impl Config {
     /// Les valeurs vides (jeton, utilisateur, mot de passe, chemin, adresse,
     /// port nul) sont ignorées, comme le faisaient les deux API HTTP.
     pub fn apply_patch(&mut self, patch: ConfigPatch) -> Result<ConfigChanges, ConfigError> {
-        // Hachage d'abord : c'est la seule étape faillible.
+        // Validation et hachage d'abord : ce sont les seules étapes faillibles.
+        let listen_addr = match patch.listen_addr.as_deref().map(str::trim) {
+            Some(a) if !a.is_empty() => {
+                if !is_valid_listen_addr(a) {
+                    return Err(ConfigError::InvalidListenAddr(
+                        a.chars().take(100).collect(),
+                    ));
+                }
+                Some(a.to_string())
+            }
+            _ => None,
+        };
         let password_hash = match patch.web_password.as_deref() {
-            Some(p) if !p.is_empty() => Some(hash_password(p).map_err(ConfigError::PasswordHash)?),
+            Some(p) if !p.is_empty() => {
+                if p.chars().count() < MIN_PASSWORD_LEN {
+                    return Err(ConfigError::PasswordTooShort);
+                }
+                Some(hash_password(p).map_err(ConfigError::PasswordHash)?)
+            }
             _ => None,
         };
         let before = self.clone();
@@ -419,11 +483,8 @@ impl Config {
         if let Some(i) = patch.auto_retry_interval_secs {
             self.auto_retry_interval_secs = i;
         }
-        if let Some(a) = patch.listen_addr {
-            let a = a.trim();
-            if !a.is_empty() {
-                self.listen_addr = a.to_string();
-            }
+        if let Some(a) = listen_addr {
+            self.listen_addr = a;
         }
         if let Some(p) = patch.listen_port
             && p > 0
@@ -456,15 +517,9 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(&tmp, data)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        }
-        fs::rename(tmp, path)
+        // Fichier temporaire 0600 synchronisé (fsync) puis renommé.
+        crate::storage::write_atomic(path, &data)
     }
 
     /// Chemin d'enregistrement effectif pour un torrent.
@@ -1071,5 +1126,71 @@ mod config_more_tests {
         assert_eq!(safe_join(base, "/etc/passwd"), None);
         assert_eq!(safe_join(base, ""), None);
         assert_eq!(safe_join(base, "."), None);
+    }
+
+    #[test]
+    fn listen_addr_must_be_an_ip_address() {
+        let mut cfg = Config::default();
+        let err = cfg
+            .apply_patch(ConfigPatch {
+                listen_addr: Some("not-an-ip".into()),
+                listen_port: Some(4000),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidListenAddr(_)));
+        assert!(err.is_validation());
+        assert!(err.to_string().contains("not-an-ip"));
+        // Patch atomique : rien n'a été appliqué.
+        assert_eq!(cfg.listen_addr, DEFAULT_LISTEN_ADDR);
+        assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
+
+        for ok in ["0.0.0.0", " 192.168.1.10 ", "::", "::1"] {
+            cfg.apply_patch(ConfigPatch {
+                listen_addr: Some(ok.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(cfg.listen_addr, ok.trim());
+        }
+        assert!(!is_valid_listen_addr("localhost"));
+        assert!(!is_valid_listen_addr("0.0.0.0:3000"));
+    }
+
+    #[test]
+    fn new_password_requires_minimum_length() {
+        let mut cfg = Config::default();
+        let short: String = "x".repeat(MIN_PASSWORD_LEN - 1);
+        let err = cfg
+            .apply_patch(ConfigPatch {
+                web_password: Some(short),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err, ConfigError::PasswordTooShort);
+        assert!(err.is_validation());
+        assert!(!cfg.has_web_password());
+        let long: String = "y".repeat(MIN_PASSWORD_LEN);
+        cfg.apply_patch(ConfigPatch {
+            web_password: Some(long.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.verify_web_password(&long));
+    }
+
+    #[test]
+    fn config_file_is_written_atomically_and_private() {
+        let dir = crate::test_support::TempDir::new();
+        let path = dir.child("config.json");
+        Config::default().save(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.child("config.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }
