@@ -44,10 +44,50 @@ fn sanitize_log_message(message: &str) -> String {
     }
 }
 
+/// Message du thread d'écriture du journal.
+enum LogMsg {
+    Entry(LogEntry),
+    /// Accusé de réception une fois toutes les entrées précédentes écrites.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Écrit le journal dans SQLite depuis un thread dédié : `AppState::log` ne
+/// bloque jamais un worker async et n'ouvre pas la base à chaque entrée.
+fn spawn_log_writer(db_path: PathBuf) -> std::sync::mpsc::Sender<LogMsg> {
+    let (tx, rx) = std::sync::mpsc::channel::<LogMsg>();
+    let spawned = std::thread::Builder::new()
+        .name("log-writer".into())
+        .spawn(move || {
+            let mut writer: Option<crate::storage::LogWriter> = None;
+            for msg in rx {
+                match msg {
+                    LogMsg::Entry(entry) => {
+                        if writer.is_none() {
+                            writer = crate::storage::LogWriter::open(&db_path);
+                        }
+                        if let Some(w) = writer.as_mut() {
+                            w.append(&entry);
+                        }
+                    }
+                    LogMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("Thread d'écriture du journal impossible : {e}");
+    }
+    tx
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     /// Base SQLite unique (`data.sqlite`), accédée exclusivement via `storage`.
+    #[allow(dead_code)]
     db_path: PathBuf,
+    /// Canal vers le thread d'écriture du journal (voir `spawn_log_writer`).
+    log_tx: std::sync::mpsc::Sender<LogMsg>,
     /// Configuration : lecture et modification exclusivement via le store.
     pub config: ConfigStore,
     /// Registre des torrents (seul point de mutation et de persistance).
@@ -105,6 +145,7 @@ impl AppState {
         let config = ConfigStore::new(config, db_path.clone(), config_path);
         Self {
             data_dir,
+            log_tx: spawn_log_writer(db_path.clone()),
             db_path,
             config,
             torrents,
@@ -144,13 +185,20 @@ impl AppState {
             level: level.to_string(),
             message,
         };
-        crate::storage::append_log(&self.db_path, &entry);
+        let _ = self.log_tx.send(LogMsg::Entry(entry.clone()));
         if let Ok(mut logs) = self.logs.lock() {
             logs.push_back(entry);
             while logs.len() > 500 {
                 logs.pop_front();
             }
         }
+    }
+
+    /// Attend (au plus `timeout`) que les entrées de journal en attente soient
+    /// écrites en base. Appelé à l'arrêt du serveur.
+    pub fn flush_logs(&self, timeout: std::time::Duration) -> bool {
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        self.log_tx.send(LogMsg::Flush(ack_tx)).is_ok() && ack_rx.recv_timeout(timeout).is_ok()
     }
 
     /// Journalise une erreur AllDebrid sauf si c'est la même que la précédente.
@@ -349,6 +397,8 @@ mod tests {
         let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
         state.log("INFO", "entrée conservée");
         state.log("ERROR", "erreur conservée");
+        // L'écriture est asynchrone (thread dédié) : attendre qu'elle soit faite.
+        assert!(state.flush_logs(std::time::Duration::from_secs(5)));
 
         let reloaded = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
         let logs: Vec<LogEntry> = reloaded.logs.lock().unwrap().iter().cloned().collect();

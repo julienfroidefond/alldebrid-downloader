@@ -202,19 +202,19 @@ async fn main() {
     {
         eprintln!("Impossible d'écrire la configuration: {e}");
     }
-    // Surcharges d'environnement non persistées (utile pour Docker).
-    if let Ok(addr) = std::env::var("AD_LISTEN_ADDR") {
-        let addr = addr.trim();
-        if !addr.is_empty() {
-            config.listen_addr = addr.to_string();
-        }
+    // Une adresse persistée invalide ne doit jamais empêcher le redémarrage.
+    let mut startup_warnings = Vec::new();
+    if !config::is_valid_listen_addr(&config.listen_addr) {
+        startup_warnings.push(format!(
+            "Adresse d'écoute persistée invalide « {} » : {} utilisée à la place",
+            config.listen_addr,
+            config::DEFAULT_LISTEN_ADDR
+        ));
+        config.listen_addr = config::DEFAULT_LISTEN_ADDR.to_string();
     }
-    if let Ok(port) = std::env::var("AD_LISTEN_PORT")
-        && let Ok(port) = port.trim().parse::<u16>()
-        && port > 0
-    {
-        config.listen_port = port;
-    }
+    // Surcharges d'environnement (utile pour Docker) : appliquées en mémoire
+    // uniquement, jamais recopiées dans la configuration persistée.
+    let (listen_addr_override, listen_port_override) = listen_overrides(&mut startup_warnings);
 
     let http = match reqwest::Client::builder()
         .user_agent(format!(
@@ -232,8 +232,6 @@ async fn main() {
         }
     };
 
-    let bind_addr = config.listen_addr.clone();
-    let bind_port = config.listen_port;
     let state = Arc::new(
         AppState::new(
             data_dir.clone(),
@@ -257,6 +255,24 @@ async fn main() {
         "INFO",
         format!("Dossier de données : {}", data_dir.display()),
     );
+    for warning in startup_warnings {
+        state.log("WARN", warning);
+    }
+    state
+        .config
+        .set_listen_overrides(listen_addr_override, listen_port_override)
+        .await;
+    // Identifiants fournis par l'environnement : verrouillés dans l'UI et l'API.
+    state.config.set_credentials_locked(bootstrap.used_env);
+    if bootstrap.changed && config_existed {
+        // Identifiants modifiés dans l'environnement depuis le dernier démarrage :
+        // toutes les sessions ouvertes avec les anciens sont révoquées.
+        state.sessions.revoke_other_sessions(None).await;
+        state.log(
+            "INFO",
+            "Identifiants administrateur modifiés dans l'environnement : toutes les sessions ont été révoquées",
+        );
+    }
     if state
         .config
         .read(|c| c.alldebrid_token.trim().is_empty())
@@ -305,8 +321,29 @@ async fn main() {
         manager::manager_loop(state_manager).await;
     });
 
+    // Purge périodique des sessions expirées (absolu ou inactivité).
+    let state_purge = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let purged = state_purge.sessions.purge_expired().await;
+            if purged > 0 {
+                state_purge.log("INFO", format!("{purged} session(s) expirée(s) purgée(s)"));
+            }
+        }
+    });
+
     let app = build_router(state.clone());
-    let addr_str = format!("{bind_addr}:{bind_port}");
+    let (bind_addr, bind_port) = state
+        .config
+        .read(|c| (c.listen_addr.clone(), c.listen_port))
+        .await;
+    let addr_str = if bind_addr.contains(':') {
+        format!("[{bind_addr}]:{bind_port}")
+    } else {
+        format!("{bind_addr}:{bind_port}")
+    };
     let addr: SocketAddr = match addr_str.parse() {
         Ok(a) => a,
         Err(e) => {
@@ -332,19 +369,100 @@ async fn main() {
     );
 
     let state_shutdown = state.clone();
+    // Enregistré avant de servir : un SIGTERM précoce est bien intercepté.
+    let signal = shutdown_signal();
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        state_shutdown.log("INFO", "Arrêt du serveur…");
+        let name = signal.await;
+        state_shutdown.log("INFO", format!("Arrêt du serveur ({name})…"));
         // Écrit les mutations différées (progression, statuts AllDebrid…).
         state_shutdown.torrents.flush().await;
     })
     .await
     {
         eprintln!("Erreur du serveur HTTP: {e}");
+    }
+    let state_logs = state.clone();
+    let _ =
+        tokio::task::spawn_blocking(move || state_logs.flush_logs(Duration::from_secs(5))).await;
+}
+
+/// Lit `AD_LISTEN_ADDR` / `AD_LISTEN_PORT` ; une valeur invalide est ignorée
+/// avec un avertissement.
+fn listen_overrides(warnings: &mut Vec<String>) -> (Option<String>, Option<u16>) {
+    let addr = std::env::var("AD_LISTEN_ADDR")
+        .ok()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .and_then(|a| {
+            if config::is_valid_listen_addr(&a) {
+                Some(a)
+            } else {
+                warnings.push(format!(
+                    "AD_LISTEN_ADDR invalide « {a} » (adresse IP attendue) : ignorée"
+                ));
+                None
+            }
+        });
+    let port = std::env::var("AD_LISTEN_PORT")
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p > 0);
+    (addr, port)
+}
+
+/// Attend Ctrl-C ou SIGTERM (`docker stop` envoie SIGTERM au PID 1, qui
+/// l'ignorerait sans gestionnaire explicite). Les gestionnaires sont installés
+/// dès l'appel, avant l'attente. Renvoie le nom du signal reçu.
+fn shutdown_signal() -> impl std::future::Future<Output = &'static str> {
+    #[cfg(unix)]
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("Écoute de SIGTERM impossible : {e}");
+            None
+        }
+    };
+    let ctrl_c = tokio::signal::ctrl_c();
+    async move {
+        #[cfg(unix)]
+        let term_recv = async {
+            match term.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let term_recv = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => "SIGINT",
+            _ = term_recv => "SIGTERM",
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shutdown_tests {
+    use super::shutdown_signal;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn sigterm_triggers_graceful_shutdown() {
+        let signal = shutdown_signal();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("commande kill");
+        assert!(status.success());
+        let name = tokio::time::timeout(Duration::from_secs(5), signal)
+            .await
+            .expect("SIGTERM non reçu");
+        assert_eq!(name, "SIGTERM");
     }
 }
 

@@ -1,16 +1,16 @@
-use crate::auth::cookie_value;
-use crate::config::{ConfigError, ConfigPatch, constant_time_eq};
+use crate::auth::{check_credentials, cookie_value, session_cookie};
+use crate::config::{ConfigError, ConfigPatch};
 use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
+use crate::sessions::{SESSION_TTL_SECS, throttle_key, truncate_username};
 use crate::state::AppState;
 use axum::body::to_bytes;
-use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Multipart, Query, Request, State};
+use axum::extract::{FromRequest, Multipart, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 const APP_VERSION: &str = "v4.6.7";
@@ -146,23 +146,21 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
 // Authentification
 // ---------------------------------------------------------------------------
 
-/// Adresse IP du pair (fournie par `ConnectInfo` en production, "unknown" en test).
-pub struct ClientIp(pub String);
+/// IP du client : pair TCP, ou `X-Forwarded-For` si le pair est un proxy de
+/// confiance (`AD_TRUSTED_PROXIES`). Voir `auth::resolve_client_ip`.
+pub use crate::auth::ClientIp;
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(
-        parts: &mut axum::http::request::Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let ip = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        Ok(ClientIp(ip))
+fn too_many_attempts(retry_after: i64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Fails.",
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&retry_after.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
     }
+    resp
 }
 
 pub async fn login(
@@ -173,41 +171,32 @@ pub async fn login(
 ) -> Response {
     let username = form.get("username").cloned().unwrap_or_default();
     let password = form.get("password").cloned().unwrap_or_default();
-    let throttle_key = format!("{peer_ip}|{username}");
+    let throttle_key = throttle_key(&peer_ip, &username);
+    let shown_user = truncate_username(&username);
 
     if let Some(retry_after) = state.sessions.login_retry_after(&throttle_key) {
-        state.log(
-            "WARN",
-            format!(
-                "Connexion temporairement bloquée pour « {username} » (ip {peer_ip}, {retry_after}s restantes)"
-            ),
-        );
-        let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "Fails.",
-        )
-            .into_response();
-        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        if state
+            .sessions
+            .should_log_login_failure(&format!("lock|{throttle_key}"))
+        {
+            state.log(
+                "WARN",
+                format!(
+                    "Connexion temporairement bloquée pour « {shown_user} » (ip {peer_ip}, {retry_after}s restantes)"
+                ),
+            );
         }
-        return resp;
+        return too_many_attempts(retry_after);
     }
 
-    let valid = state
-        .config
-        .read(|cfg| {
-            let user_ok = constant_time_eq(&username, &cfg.web_username);
-            let pass_ok = cfg.verify_web_password(&password);
-            user_ok && pass_ok
-        })
-        .await;
-    if !valid {
+    if !check_credentials(&state, &username, &password).await {
         state.sessions.record_login_failure(&throttle_key);
-        state.log(
-            "WARN",
-            format!("Échec de connexion pour « {username} » (ip {peer_ip})"),
-        );
+        if state.sessions.should_log_login_failure(&throttle_key) {
+            state.log(
+                "WARN",
+                format!("Échec de connexion pour « {shown_user} » (ip {peer_ip})"),
+            );
+        }
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -217,17 +206,7 @@ pub async fn login(
     }
     state.sessions.record_login_success(&throttle_key);
     let token = state.sessions.create_session().await;
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|v| v.trim().eq_ignore_ascii_case("https"))
-        .unwrap_or(false);
-    let cookie = format!(
-        "SID={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={}{}",
-        30 * 24 * 3600,
-        if secure { "; Secure" } else { "" }
-    );
+    let cookie = session_cookie(&headers, &token, SESSION_TTL_SECS);
     let mut resp = ok_text("Ok.");
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
@@ -235,7 +214,7 @@ pub async fn login(
     if state.sessions.should_log_login_success(&throttle_key) {
         state.log(
             "INFO",
-            format!("Connexion réussie : {username} (ip {peer_ip})"),
+            format!("Connexion réussie : {shown_user} (ip {peer_ip})"),
         );
     }
     resp
@@ -246,10 +225,9 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         state.sessions.drop_session(&token).await;
     }
     let mut resp = ok_text("Ok.");
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("SID=; HttpOnly; Path=/; Max-Age=0"),
-    );
+    if let Ok(v) = HeaderValue::from_str(&session_cookie(&headers, "", 0)) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
     resp
 }
 
@@ -367,6 +345,14 @@ pub async fn set_preferences(
             return ok_text("Ok.");
         }
     };
+    // Identifiants gérés par l'environnement : le champ est ignoré (les autres
+    // préférences sont appliquées) et le refus est journalisé.
+    if changes.credentials_locked_ignored {
+        state.log(
+            "WARN",
+            "setPreferences : changement d'identifiant ignoré, les identifiants sont gérés par l'environnement (AD_ADMIN_USERNAME)",
+        );
+    }
     // Comme côté interface web : un changement d'identifiant révoque toutes les
     // sessions sauf celle de l'appelant (aucune si l'appel est authentifié en Basic).
     if changes.credentials_changed {
@@ -1090,6 +1076,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(clear.contains("Max-Age=0"));
+        assert!(clear.contains("SameSite=Lax"));
         assert_eq!(body_text(resp).await, "Ok.");
         let resp = send(&router, get_req("/api/v2/app/version", Some(&cookie))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -2202,6 +2189,44 @@ mod security_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "Ok.");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_preferences_ignores_username_when_managed_by_env() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        app.state.config.set_credentials_locked(true);
+        let router = app.router();
+        let cookie = app.session_cookie().await;
+        let other = app.session_cookie().await;
+
+        let json = r#"{"web_ui_username":"intrus","start_paused":true}"#;
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/app/setPreferences",
+                Some(&cookie),
+                &[("json", json)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.web_username, "admin");
+        // Les autres préférences sont appliquées.
+        assert!(cfg.add_paused_default);
+        // Aucune révocation : l'identifiant n'a pas changé.
+        let resp = send(
+            &router,
+            crate::test_support::get_req("/api/v2/app/version", Some(&other)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let logs = app.state.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.message.contains("gérés par l'environnement"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

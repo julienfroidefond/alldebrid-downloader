@@ -6,7 +6,9 @@ use crate::model::Torrent;
 use crate::state::LogEntry;
 use crate::stats::{HistoryEntry, HistoryTotals, SampleCounts, StatsSample};
 use rusqlite::{Connection, params};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const CONFIG_KEY: &str = "config";
 /// Durée de rétention des échantillons statistiques.
@@ -14,15 +16,64 @@ const SAMPLES_RETENTION_SECS: i64 = 30 * 24 * 3600;
 /// Nombre maximal d'entrées d'historique renvoyées.
 const HISTORY_LIMIT: i64 = 5000;
 
-/// Crée toutes les tables (idempotent) et applique les migrations de colonnes.
+/// Version courante du schéma (`PRAGMA user_version`).
+///
+/// - 1 : compteurs par statut dans `samples` ;
+/// - 2 : `web_sessions` stocke l'empreinte SHA-256 des jetons et la date de
+///   dernière activité. Les sessions existantes (jetons en clair) sont
+///   supprimées lors de la migration : les utilisateurs doivent se reconnecter.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Bases déjà initialisées dans ce processus : `init` n'est rejoué (CREATE,
+/// migrations, chmod) qu'une fois par chemin.
+fn initialized() -> &'static Mutex<HashSet<PathBuf>> {
+    static INIT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    INIT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Journalise une erreur SQLite de schéma (le module n'a pas accès au journal
+/// d'activité : la sortie d'erreur suffit pour le diagnostic).
+fn report(context: &str, result: rusqlite::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[storage] {context} : {e}");
+            false
+        }
+    }
+}
+
+/// Exécute un `ALTER TABLE … ADD COLUMN` en ignorant uniquement l'erreur
+/// « colonne déjà existante » (bases créées directement avec le schéma récent).
+fn add_column(conn: &Connection, table: &str, definition: &str) -> bool {
+    match conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), []) {
+        Ok(_) => true,
+        Err(e) if e.to_string().contains("duplicate column name") => true,
+        Err(e) => {
+            eprintln!("[storage] migration {table}.{definition} : {e}");
+            false
+        }
+    }
+}
+
+/// Crée toutes les tables (idempotent) et applique les migrations versionnées.
 /// Les noms de tables et de colonnes doivent rester stables : les bases
 /// existantes en production sont relues telles quelles.
 pub fn init(path: &Path) {
-    let Ok(conn) = Connection::open(path) else {
+    if initialized().lock().unwrap().contains(path) {
         return;
+    }
+    let conn = match Connection::open(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[storage] ouverture de {} impossible : {e}", path.display());
+            return;
+        }
     };
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
+    let mut ok = report(
+        "création des tables de base",
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS torrents (hash TEXT PRIMARY KEY, payload TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -31,9 +82,12 @@ pub fn init(path: &Path) {
             message TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_logs_id ON logs(id);",
+        ),
     );
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS samples (
+    ok &= report(
+        "création des tables statistiques",
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS samples (
             ts INTEGER PRIMARY KEY,
             speed INTEGER NOT NULL,
             downloaded INTEGER NOT NULL,
@@ -58,25 +112,60 @@ pub fn init(path: &Path) {
             PRIMARY KEY (hash, completed_on)
         );
         CREATE INDEX IF NOT EXISTS idx_history_completed ON history(completed_on);",
+        ),
     );
-    let _ = conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS web_sessions (
+    ok &= report(
+        "création de la table des sessions",
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS web_sessions (
             token TEXT PRIMARY KEY,
-            expires_at INTEGER NOT NULL
+            expires_at INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at);",
+        ),
     );
-    // Migration des bases créées avant l'ajout des compteurs par statut.
-    for column in ["completed", "fetching", "queued", "errors", "paused"] {
-        let _ = conn.execute(
-            &format!("ALTER TABLE samples ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
-            [],
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap_or(0);
+    if ok && version < 1 {
+        // Bases créées avant l'ajout des compteurs par statut.
+        for column in ["completed", "fetching", "queued", "errors", "paused"] {
+            ok &= add_column(
+                &conn,
+                "samples",
+                &format!("{column} INTEGER NOT NULL DEFAULT 0"),
+            );
+        }
+    }
+    if ok && version < 2 {
+        // Jetons de session désormais hachés : les anciennes lignes (jetons en
+        // clair) ne peuvent plus correspondre et sont supprimées.
+        ok &= add_column(
+            &conn,
+            "web_sessions",
+            "last_seen INTEGER NOT NULL DEFAULT 0",
+        );
+        ok &= report(
+            "invalidation des sessions en clair",
+            conn.execute("DELETE FROM web_sessions", []).map(|_| ()),
+        );
+    }
+    if ok && version < SCHEMA_VERSION {
+        ok &= report(
+            "mise à jour de la version du schéma",
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}")),
         );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            eprintln!("[storage] chmod 600 de {} impossible : {e}", path.display());
+        }
+    }
+    if ok {
+        initialized().lock().unwrap().insert(path.to_path_buf());
     }
 }
 
@@ -104,19 +193,49 @@ pub fn load_logs(db_path: &Path) -> Vec<LogEntry> {
     logs
 }
 
-pub fn append_log(db_path: &Path, entry: &LogEntry) {
-    init(db_path);
-    let Ok(conn) = Connection::open(db_path) else {
-        return;
-    };
-    let _ = conn.execute(
-        "INSERT INTO logs (ts, level, message) VALUES (?1, ?2, ?3)",
-        params![entry.ts, entry.level, entry.message],
-    );
-    let _ = conn.execute(
-        "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)",
-        [],
-    );
+/// Nombre d'insertions entre deux purges de la table `logs`.
+const LOG_PRUNE_EVERY: u32 = 50;
+
+/// Écrivain de journal : une connexion SQLite conservée (pas de réouverture
+/// ni de réinitialisation du schéma à chaque entrée). Utilisé depuis un thread
+/// dédié, jamais depuis un worker async.
+pub struct LogWriter {
+    conn: Connection,
+    since_prune: u32,
+}
+
+impl LogWriter {
+    pub fn open(db_path: &Path) -> Option<Self> {
+        init(db_path);
+        match Connection::open(db_path) {
+            Ok(conn) => Some(Self {
+                conn,
+                since_prune: 0,
+            }),
+            Err(e) => {
+                eprintln!("[storage] journal : ouverture impossible : {e}");
+                None
+            }
+        }
+    }
+
+    pub fn append(&mut self, entry: &LogEntry) {
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO logs (ts, level, message) VALUES (?1, ?2, ?3)",
+            params![entry.ts, entry.level, entry.message],
+        ) {
+            eprintln!("[storage] écriture du journal impossible : {e}");
+            return;
+        }
+        self.since_prune += 1;
+        if self.since_prune >= LOG_PRUNE_EVERY {
+            self.since_prune = 0;
+            let _ = self.conn.execute(
+                "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)",
+                [],
+            );
+        }
+    }
 }
 
 pub fn load_config(db_path: &Path, legacy_path: &Path) -> Config {
@@ -199,59 +318,131 @@ pub fn save_torrents(db_path: &Path, legacy_path: &Path, torrents: &[Torrent]) {
     }
     let _ = tx.commit();
     let payload = serde_json::json!({ "torrents": torrents });
-    if let Ok(data) = serde_json::to_vec_pretty(&payload) {
-        let _ = std::fs::write(legacy_path, data);
+    if let Ok(data) = serde_json::to_vec_pretty(&payload)
+        && let Err(e) = write_atomic(legacy_path, &data)
+    {
+        eprintln!(
+            "[storage] export {} impossible : {e}",
+            legacy_path.display()
+        );
+    }
+}
+
+/// Écriture atomique : fichier temporaire (0600) synchronisé puis renommé, de
+/// sorte qu'un arrêt brutal ne laisse jamais un fichier tronqué.
+pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut file = std::fs::File::create(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(legacy_path, std::fs::Permissions::from_mode(0o600));
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        file.write_all(data)?;
+        file.sync_all()?;
     }
+    std::fs::rename(&tmp, path)
 }
 
 // --- Sessions web -----------------------------------------------------------
 
-/// Enregistre une session et purge au passage les sessions expirées.
-pub fn insert_session(db_path: &Path, token: &str, expires_at: i64, now: i64) {
+/// Enregistre une session (empreinte du jeton) et purge au passage les
+/// sessions expirées.
+pub fn insert_session(db_path: &Path, token_hash: &str, expires_at: i64, now: i64, idle: i64) {
     let Ok(conn) = Connection::open(db_path) else {
         return;
     };
-    let _ = conn.execute(
-        "DELETE FROM web_sessions WHERE expires_at <= ?1",
-        params![now],
-    );
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO web_sessions (token, expires_at) VALUES (?1, ?2)",
-        params![token, expires_at],
-    );
+    let _ = purge_with(&conn, now, idle);
+    if let Err(e) = conn.execute(
+        "INSERT OR REPLACE INTO web_sessions (token, expires_at, last_seen) VALUES (?1, ?2, ?3)",
+        params![token_hash, expires_at, now],
+    ) {
+        eprintln!("[storage] création de session impossible : {e}");
+    }
 }
 
-/// Date d'expiration d'une session, si elle existe.
-pub fn session_expiry(db_path: &Path, token: &str) -> Option<i64> {
+/// Vérifie une session (expiration absolue et d'inactivité) et met à jour sa
+/// dernière activité si elle date de plus de `touch_after` secondes.
+pub fn touch_session(
+    db_path: &Path,
+    token_hash: &str,
+    now: i64,
+    idle: i64,
+    touch_after: i64,
+) -> bool {
+    let Ok(conn) = Connection::open(db_path) else {
+        return false;
+    };
+    let Ok((expires_at, last_seen)) = conn.query_row(
+        "SELECT expires_at, last_seen FROM web_sessions WHERE token = ?1",
+        params![token_hash],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    ) else {
+        return false;
+    };
+    if expires_at <= now || now - last_seen >= idle {
+        return false;
+    }
+    if now - last_seen >= touch_after {
+        let _ = conn.execute(
+            "UPDATE web_sessions SET last_seen = ?1 WHERE token = ?2",
+            params![now, token_hash],
+        );
+    }
+    true
+}
+
+/// Date d'expiration absolue d'une session, si elle existe.
+#[cfg(test)]
+pub fn session_expiry(db_path: &Path, token_hash: &str) -> Option<i64> {
     let conn = Connection::open(db_path).ok()?;
     conn.query_row(
         "SELECT expires_at FROM web_sessions WHERE token = ?1",
-        params![token],
+        params![token_hash],
         |row| row.get::<_, i64>(0),
     )
     .ok()
 }
 
-pub fn delete_session(db_path: &Path, token: &str) {
+pub fn delete_session(db_path: &Path, token_hash: &str) {
     if let Ok(conn) = Connection::open(db_path) {
-        let _ = conn.execute("DELETE FROM web_sessions WHERE token = ?1", params![token]);
+        let _ = conn.execute(
+            "DELETE FROM web_sessions WHERE token = ?1",
+            params![token_hash],
+        );
     }
 }
 
-/// Supprime toutes les sessions sauf `keep` (toutes si `None`).
+/// Supprime toutes les sessions sauf `keep` (empreinte ; toutes si `None`).
 pub fn delete_sessions_except(db_path: &Path, keep: Option<&str>) {
     let Ok(conn) = Connection::open(db_path) else {
         return;
     };
-    let _ = match keep {
+    let result = match keep {
         Some(keep) => conn.execute("DELETE FROM web_sessions WHERE token != ?1", params![keep]),
         None => conn.execute("DELETE FROM web_sessions", []),
     };
+    if let Err(e) = result {
+        eprintln!("[storage] révocation des sessions impossible : {e}");
+    }
+}
+
+fn purge_with(conn: &Connection, now: i64, idle: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM web_sessions WHERE expires_at <= ?1 OR last_seen <= ?2",
+        params![now, now - idle],
+    )
+}
+
+/// Supprime les sessions expirées (absolu ou inactivité) ; renvoie leur nombre.
+pub fn purge_sessions(db_path: &Path, now: i64, idle: i64) -> usize {
+    Connection::open(db_path)
+        .and_then(|conn| purge_with(&conn, now, idle))
+        .unwrap_or(0)
 }
 
 // --- Statistiques et historique ---------------------------------------------
@@ -408,5 +599,89 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].total, 5);
         assert_eq!(samples[0].paused, 0);
+    }
+
+    #[test]
+    fn legacy_plaintext_sessions_are_invalidated_by_migration() {
+        let dir = TempDir::new();
+        let path = dir.child("data.sqlite");
+        // Base d'avant la migration : jetons en clair, sans last_seen.
+        let conn = super::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE web_sessions (token TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+             INSERT INTO web_sessions VALUES ('jeton-en-clair', 99999999999);",
+        )
+        .unwrap();
+        drop(conn);
+        super::init(&path);
+        assert!(super::session_expiry(&path, "jeton-en-clair").is_none());
+        let conn = super::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, super::SCHEMA_VERSION);
+        drop(conn);
+
+        // Nouvelle session (empreinte) : la colonne last_seen est utilisable.
+        let now = crate::model::now();
+        super::insert_session(&path, "empreinte", now + 100, now, 1000);
+        assert!(super::touch_session(&path, "empreinte", now, 1000, 60));
+        assert!(!super::touch_session(
+            &path,
+            "empreinte",
+            now + 1000,
+            1000,
+            60
+        ));
+        assert_eq!(super::purge_sessions(&path, now + 1000, 1000), 1);
+    }
+
+    #[test]
+    fn init_reports_failure_and_is_not_memoized_on_error() {
+        let dir = TempDir::new();
+        // Un dossier à la place de la base : l'initialisation échoue.
+        let path = dir.child("data.sqlite");
+        std::fs::create_dir_all(&path).unwrap();
+        super::init(&path);
+        assert!(!super::initialized().lock().unwrap().contains(&path));
+        let ok = dir.child("ok.sqlite");
+        super::init(&ok);
+        assert!(super::initialized().lock().unwrap().contains(&ok));
+    }
+
+    #[test]
+    fn torrents_export_is_written_atomically() {
+        let dir = TempDir::new();
+        let db = dir.child("data.sqlite");
+        let legacy = dir.child("torrents.json");
+        super::init(&db);
+        std::fs::write(&legacy, b"ancien contenu").unwrap();
+        super::save_torrents(&db, &legacy, &[]);
+        let text = std::fs::read_to_string(&legacy).unwrap();
+        assert!(text.contains("\"torrents\""));
+        assert!(!dir.child("torrents.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&legacy).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn log_writer_appends_and_prunes() {
+        let dir = TempDir::new();
+        let db = dir.child("data.sqlite");
+        let mut w = super::LogWriter::open(&db).unwrap();
+        for i in 0..600 {
+            w.append(&crate::state::LogEntry {
+                ts: i,
+                level: "INFO".into(),
+                message: format!("m{i}"),
+            });
+        }
+        let logs = super::load_logs(&db);
+        assert_eq!(logs.len(), 500);
+        assert_eq!(logs.last().unwrap().message, "m599");
     }
 }

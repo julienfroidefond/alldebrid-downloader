@@ -65,13 +65,25 @@ fn is_public_ip(ip: IpAddr) -> bool {
             let doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
             // IPv4-compatible (::a.b.c.d) : forme obsolète, refusée par prudence.
             let ipv4_compatible = seg[..6].iter().all(|s| *s == 0);
+            // Mécanismes de transition qui encapsulent une IPv4 arbitraire
+            // (éventuellement privée) : 6to4 (2002::/16) et Teredo (2001::/32).
+            let six_to_four = seg[0] == 0x2002;
+            let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+            // Site-local (fec0::/10), obsolète mais encore routé en interne.
+            let site_local = (seg[0] & 0xffc0) == 0xfec0;
+            // Préfixe « discard-only » (100::/64).
+            let discard = seg[0] == 0x0100 && seg[1..4].iter().all(|s| *s == 0);
             !(unspecified
                 || loopback
                 || multicast
                 || link_local
                 || unique_local
                 || doc
-                || ipv4_compatible)
+                || ipv4_compatible
+                || six_to_four
+                || teredo
+                || site_local
+                || discard)
         }
     }
 }
@@ -128,6 +140,9 @@ pub(crate) async fn fetch_torrent_url(
                 env!("CARGO_PKG_VERSION")
             ))
             .redirect(reqwest::redirect::Policy::none())
+            // Ignore HTTP(S)_PROXY : un proxy contournerait la résolution
+            // épinglée et donc la protection SSRF.
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(25));
         if host.parse::<IpAddr>().is_err() {
@@ -237,6 +252,19 @@ mod tests {
             assert!(!is_public_ip(ip(blocked)), "{blocked} devrait être bloquée");
         }
         assert!(is_public_ip(ip("172.32.0.1")));
+        // Transition IPv6 et plages obsolètes : 6to4, Teredo, site-local, discard.
+        for blocked in [
+            "2002:7f00:1::",
+            "2002:c0a8:101::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "feff::1",
+            "100::1",
+        ] {
+            assert!(!is_public_ip(ip(blocked)), "{blocked} devrait être bloquée");
+        }
+        // 2001:4860:: (Google) reste publique : seul 2001::/32 est Teredo.
+        assert!(is_public_ip(ip("2001:4860:4860::8888")));
         assert!(is_public_ip(ip("172.15.255.255")));
     }
 
