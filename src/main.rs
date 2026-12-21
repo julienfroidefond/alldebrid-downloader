@@ -1,6 +1,7 @@
 #![recursion_limit = "512"]
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
+mod ad_account;
 mod alldebrid;
 mod api;
 mod auth;

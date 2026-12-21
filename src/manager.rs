@@ -15,8 +15,7 @@ use uuid::Uuid;
 pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
     let token = state.config.read().await.alldebrid_token.trim().to_string();
     if token.is_empty() {
-        *state.alldebrid_user.write().await = None;
-        *state.alldebrid_user_error.write().await = None;
+        state.ad_account.clear_user();
         return;
     }
     let ad = state.alldebrid(token);
@@ -34,13 +33,12 @@ pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
                     }
                 ),
             );
-            *state.alldebrid_user.write().await = Some(user);
-            *state.alldebrid_user_error.write().await = None;
+            state.ad_account.set_user(Ok(user));
         }
         Err(e) => {
             let msg = e.to_string();
             state.log("WARN", format!("Connexion AllDebrid impossible : {msg}"));
-            *state.alldebrid_user_error.write().await = Some(msg);
+            state.ad_account.set_user(Err(msg));
         }
     }
 }
@@ -113,7 +111,7 @@ async fn poll_ad(state: &Arc<AppState>) {
     let ad = state.alldebrid(token);
     let statuses = match ad.magnet_status_all().await {
         Ok(list) => {
-            state.clear_ad_error();
+            state.ad_account.clear_error();
             list
         }
         Err(e) => {
@@ -135,7 +133,7 @@ async fn poll_ad(state: &Arc<AppState>) {
         match ad.magnet_status(id).await {
             Ok(Some(st)) => {
                 apply_status(state, &h, &st).await;
-                state.clear_ad_error();
+                state.ad_account.clear_error();
             }
             Ok(None) => {
                 mark_missing_tick(state, &h).await;
@@ -512,22 +510,23 @@ mod tests {
         let app = TestApp::new(&mock).await;
 
         refresh_alldebrid_user(&app.state).await;
-        let user = app.state.alldebrid_user.read().await.clone().unwrap();
+        let (user, err) = app.state.ad_account.user_status();
+        let user = user.unwrap();
         assert_eq!(user.username, "mockuser");
         assert!(user.is_premium);
-        assert!(app.state.alldebrid_user_error.read().await.is_none());
+        assert!(err.is_none());
 
         mock.with_inner(|s| {
             s.user_error = Some(("AUTH_BLOCKED".into(), "email verification".into()));
         });
         refresh_alldebrid_user(&app.state).await;
-        let err = app.state.alldebrid_user_error.read().await.clone().unwrap();
-        assert!(err.contains("email verification"));
+        let (user, err) = app.state.ad_account.user_status();
+        assert!(err.unwrap().contains("email verification"));
+        assert_eq!(user.unwrap().username, "mockuser");
 
         app.state.config.write().await.alldebrid_token.clear();
         refresh_alldebrid_user(&app.state).await;
-        assert!(app.state.alldebrid_user.read().await.is_none());
-        assert!(app.state.alldebrid_user_error.read().await.is_none());
+        assert!(matches!(app.state.ad_account.user_status(), (None, None)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1046,23 +1045,27 @@ mod tests {
         insert(&app, t).await;
         poll_ad(&app.state).await;
         poll_ad(&app.state).await;
-        assert!(app.state.last_ad_error.lock().unwrap().is_some());
-        let warn_count = app
+        let warns: Vec<String> = app
             .state
             .logs
             .lock()
             .unwrap()
             .iter()
             .filter(|l| l.message.contains("slow down"))
-            .count();
-        assert_eq!(warn_count, 1);
+            .map(|l| l.message.clone())
+            .collect();
+        assert_eq!(warns.len(), 1);
+        // L'erreur est mémorisée : elle ne serait pas journalisée à nouveau.
+        let last_err = warns[0].strip_prefix("AllDebrid: ").unwrap().to_string();
+        assert!(!app.state.ad_account.should_log_error(&last_err));
 
         mock.with_inner(|s| {
             s.status_error = None;
             s.insert_magnet(702, &"c".repeat(40), "waiting", 4, vec![]);
         });
         poll_ad(&app.state).await;
-        assert!(app.state.last_ad_error.lock().unwrap().is_none());
+        // Retour à la normale : la même erreur serait de nouveau journalisée.
+        assert!(app.state.ad_account.should_log_error(&last_err));
         assert!(
             app.state
                 .torrents

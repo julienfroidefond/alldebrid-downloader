@@ -1,4 +1,5 @@
-use crate::alldebrid::{AdPin, AdUserInfo, AllDebrid};
+use crate::ad_account::AdAccount;
+use crate::alldebrid::AllDebrid;
 use crate::config::Config;
 use crate::model::now;
 use crate::sessions::Sessions;
@@ -62,9 +63,8 @@ pub struct AppState {
     /// Échantillons statistiques et historique des téléchargements terminés.
     pub stats: StatsHistory,
     pub controls: Mutex<HashMap<String, DownloadControl>>,
-    pub alldebrid_user: RwLock<Option<AdUserInfo>>,
-    pub alldebrid_user_error: RwLock<Option<String>>,
-    pub pin_pending: RwLock<Option<AdPin>>,
+    /// Compte AllDebrid : utilisateur, PIN en attente, déduplication des erreurs.
+    pub ad_account: AdAccount,
     pub notify: Notify,
     pub rid: AtomicU64,
     #[allow(dead_code)]
@@ -74,7 +74,6 @@ pub struct AppState {
     /// Autorise le téléchargement d'URL .torrent vers des adresses privées
     /// (uniquement activé dans les tests ; toujours false en production).
     pub allow_private_url_fetch: AtomicBool,
-    pub last_ad_error: Mutex<Option<String>>,
 }
 
 fn format_ts(ts: i64) -> String {
@@ -115,16 +114,13 @@ impl AppState {
             sessions,
             stats,
             controls: Mutex::new(HashMap::new()),
-            alldebrid_user: RwLock::new(None),
-            alldebrid_user_error: RwLock::new(None),
-            pin_pending: RwLock::new(None),
+            ad_account: AdAccount::default(),
             notify: Notify::new(),
             rid: AtomicU64::new(0),
             started_at: now(),
             http,
             api_base,
             allow_private_url_fetch: AtomicBool::new(false),
-            last_ad_error: Mutex::new(None),
         }
     }
 
@@ -159,17 +155,11 @@ impl AppState {
         }
     }
 
+    /// Journalise une erreur AllDebrid sauf si c'est la même que la précédente.
     pub fn log_once_ad_error(&self, err: &str) {
-        let mut last = self.last_ad_error.lock().unwrap();
-        if last.as_deref() != Some(err) {
-            *last = Some(err.to_string());
-            drop(last);
+        if self.ad_account.should_log_error(err) {
             self.log("WARN", format!("AllDebrid: {err}"));
         }
-    }
-
-    pub fn clear_ad_error(&self) {
-        *self.last_ad_error.lock().unwrap() = None;
     }
 
     pub async fn save_config(&self) {
@@ -336,7 +326,7 @@ mod tests {
         assert!(errs[0].contains("même erreur"));
         assert!(errs[1].contains("autre erreur"));
 
-        state.clear_ad_error();
+        state.ad_account.clear_error();
         state.log_once_ad_error("même erreur");
         let warns = state
             .logs
