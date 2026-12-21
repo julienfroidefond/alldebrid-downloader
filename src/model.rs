@@ -336,7 +336,11 @@ impl Torrent {
     }
 
     fn selected_size(&self) -> u64 {
-        self.files.iter().filter(|f| f.selected).map(|f| f.size).sum()
+        self.files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.size)
+            .sum()
     }
 
     /// Tous les fichiers sélectionnés sont-ils téléchargés ?
@@ -404,7 +408,12 @@ impl Torrent {
     /// AllDebrid signale un échec ; les codes « indisponible » programment une
     /// nouvelle tentative automatique si `retry_at` est fourni et que le
     /// torrent n'est pas en pause.
-    pub fn debrid_failed(&mut self, msg: impl Into<String>, unavailable: bool, retry_at: Option<i64>) {
+    pub fn debrid_failed(
+        &mut self,
+        msg: impl Into<String>,
+        unavailable: bool,
+        retry_at: Option<i64>,
+    ) {
         self.fail(msg);
         self.availability = if unavailable {
             Availability::Unavailable
@@ -521,6 +530,7 @@ impl Torrent {
         self.error = None;
         self.dlspeed = 0;
         self.last_activity = now();
+        self.refresh_totals();
     }
 
     /// Mise en pause par l'utilisateur. Sans effet sur un torrent terminé

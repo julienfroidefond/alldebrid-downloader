@@ -1,8 +1,9 @@
 use crate::alldebrid::{AdPin, AdUserInfo, AllDebrid};
 use crate::config::Config;
-use crate::model::{FileStatus, Torrent, TorrentState, now};
+use crate::model::now;
 use crate::sessions::Sessions;
 use crate::stats::{SampleCounts, StatsHistory};
+use crate::torrent_store::TorrentStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -50,11 +51,11 @@ fn sanitize_log_message(message: &str) -> String {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub config_path: PathBuf,
-    state_path: PathBuf,
     /// Base SQLite unique (`data.sqlite`), accédée exclusivement via `storage`.
     db_path: PathBuf,
     pub config: RwLock<Config>,
-    pub torrents: RwLock<HashMap<String, Torrent>>,
+    /// Registre des torrents (seul point de mutation et de persistance).
+    pub torrents: TorrentStore,
     pub logs: Mutex<VecDeque<LogEntry>>,
     /// Sessions web et limitation des tentatives de connexion.
     pub sessions: Sessions,
@@ -74,7 +75,6 @@ pub struct AppState {
     /// (uniquement activé dans les tests ; toujours false en production).
     pub allow_private_url_fetch: AtomicBool,
     pub last_ad_error: Mutex<Option<String>>,
-    save_lock: tokio::sync::Mutex<()>,
 }
 
 fn format_ts(ts: i64) -> String {
@@ -103,38 +103,14 @@ impl AppState {
         let persisted_logs = crate::storage::load_logs(&db_path);
         let sessions = Sessions::new(db_path.clone());
         let stats = StatsHistory::new(db_path.clone());
-        let mut torrents: HashMap<String, Torrent> = HashMap::new();
-        let persisted = crate::storage::load_torrents(&db_path, &state_path);
-        stats.backfill_history(&persisted);
-        for mut t in persisted {
-            if t.uid.is_empty() {
-                t.uid = Uuid::new_v4().to_string();
-            }
-            // Un téléchargement interrompu par l'arrêt du serveur repart en file.
-            if t.state == TorrentState::Downloading {
-                t.state = if t.paused {
-                    TorrentState::Paused
-                } else {
-                    TorrentState::Queued
-                };
-            }
-            t.dlspeed = 0;
-            for f in &mut t.files {
-                if f.status == FileStatus::Downloading {
-                    f.status = FileStatus::Pending;
-                }
-            }
-            if !t.hash.is_empty() {
-                torrents.insert(t.hash.clone(), t);
-            }
-        }
+        let torrents = TorrentStore::open(db_path.clone(), state_path);
+        torrents.read(|ts| stats.backfill_history(ts)).await;
         Self {
             data_dir,
             config_path,
-            state_path,
             db_path,
             config: RwLock::new(config),
-            torrents: RwLock::new(torrents),
+            torrents,
             logs: Mutex::new(VecDeque::from(persisted_logs)),
             sessions,
             stats,
@@ -149,7 +125,6 @@ impl AppState {
             api_base,
             allow_private_url_fetch: AtomicBool::new(false),
             last_ad_error: Mutex::new(None),
-            save_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -159,7 +134,10 @@ impl AppState {
 
     /// Persiste un échantillon statistique à partir de l'état courant des torrents.
     pub async fn record_stats_sample(&self) {
-        let counts = SampleCounts::from_torrents(self.torrents.read().await.values());
+        let counts = self
+            .torrents
+            .read(|ts| SampleCounts::from_torrents(ts))
+            .await;
         self.stats.record_sample(counts).await;
     }
 
@@ -194,15 +172,6 @@ impl AppState {
         *self.last_ad_error.lock().unwrap() = None;
     }
 
-    pub async fn save(&self) {
-        let _guard = self.save_lock.lock().await;
-        let torrents: Vec<Torrent> = {
-            let map = self.torrents.read().await;
-            map.values().cloned().collect()
-        };
-        crate::storage::save_torrents(&self.db_path, &self.state_path, &torrents);
-    }
-
     pub async fn save_config(&self) {
         let cfg = self.config.read().await.clone();
         if let Err(e) = crate::storage::save_config(&self.db_path, &self.config_path, &cfg) {
@@ -215,10 +184,6 @@ impl AppState {
 
     pub fn notify_worker(&self) {
         self.notify.notify_one();
-    }
-
-    pub async fn snapshot(&self, hash: &str) -> Option<Torrent> {
-        self.torrents.read().await.get(hash).cloned()
     }
 }
 
@@ -291,20 +256,19 @@ mod tests {
         .unwrap();
 
         let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
-        let map = state.torrents.read().await;
-        assert_eq!(map.len(), 3);
+        assert_eq!(state.torrents.list().await.len(), 3);
 
-        let a = map.get(&"a".repeat(40)).unwrap();
+        let a = state.torrents.get(&"a".repeat(40)).await.unwrap();
         assert_eq!(a.state, TorrentState::Queued);
         assert_eq!(a.dlspeed, 0);
         assert!(!a.uid.is_empty());
         assert_eq!(a.files[0].status, FileStatus::Pending);
 
-        let b = map.get(&"b".repeat(40)).unwrap();
+        let b = state.torrents.get(&"b".repeat(40)).await.unwrap();
         assert_eq!(b.state, TorrentState::Paused);
         assert_eq!(b.uid, "uid-2");
 
-        let c = map.get(&"c".repeat(40)).unwrap();
+        let c = state.torrents.get(&"c".repeat(40)).await.unwrap();
         assert_eq!(c.state, TorrentState::Completed);
     }
 
@@ -313,7 +277,7 @@ mod tests {
         let dir = TempDir::new();
         std::fs::write(dir.child("torrents.json"), b"not json").unwrap();
         let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
-        assert!(state.torrents.read().await.is_empty());
+        assert!(state.torrents.list().await.is_empty());
     }
 
     #[tokio::test]
@@ -327,8 +291,7 @@ mod tests {
         t.state = TorrentState::Downloading;
         t.size = 100;
         t.downloaded = 50;
-        state.torrents.write().await.insert(t.hash.clone(), t);
-        state.save().await;
+        state.torrents.insert(t).await;
 
         assert!(dir.child("torrents.json").exists());
         assert!(!dir.child("torrents.json.tmp").exists());
@@ -338,25 +301,10 @@ mod tests {
         assert_eq!(v["torrents"].as_array().unwrap().len(), 1);
 
         let reloaded = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
-        let map = reloaded.torrents.read().await;
-        let t = map.get(&"d".repeat(40)).unwrap();
+        let t = reloaded.torrents.get(&"d".repeat(40)).await.unwrap();
         assert_eq!(t.name, "saved");
         assert_eq!(t.state, TorrentState::Queued);
         assert_eq!(t.downloaded, 50);
-    }
-
-    #[tokio::test]
-    async fn snapshot_returns_clone_or_none() {
-        let dir = TempDir::new();
-        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
-        assert!(state.snapshot("missing").await.is_none());
-        let mut t = Torrent::default();
-        t.uid = "u".into();
-        t.hash = "e".repeat(40);
-        t.name = "snap".into();
-        state.torrents.write().await.insert(t.hash.clone(), t);
-        let snap = state.snapshot(&"e".repeat(40)).await.unwrap();
-        assert_eq!(snap.name, "snap");
     }
 
     #[tokio::test]
@@ -476,7 +424,13 @@ mod security_tests {
         assert!(msg.ends_with('…'));
         assert!(msg.chars().count() <= 2001);
 
-        state.save().await;
+        state
+            .torrents
+            .insert(crate::model::Torrent {
+                hash: "f".repeat(40),
+                ..Default::default()
+            })
+            .await;
         let state_path = dir.child("torrents.json");
         assert!(state_path.exists());
         #[cfg(unix)]

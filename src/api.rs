@@ -113,62 +113,66 @@ fn disk_space(path: &str) -> (u64, u64) {
 
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     let cfg = state.config.read().await.clone();
-    let (mut views, counts, dl_speed, downloaded) = {
-        let map = state.torrents.read().await;
-        let views: Vec<TorrentView> = map.values().map(TorrentView::from_torrent).collect();
-        let total = map.len();
-        let downloading = map
-            .values()
-            .filter(|t| t.state == TorrentState::Downloading)
-            .count();
-        let fetching = map
-            .values()
-            .filter(|t| t.state == TorrentState::Fetching)
-            .count();
-        let queued = map
-            .values()
-            .filter(|t| t.state == TorrentState::Queued)
-            .count();
-        let paused = map
-            .values()
-            .filter(|t| t.state == TorrentState::Paused)
-            .count();
-        let completed = map
-            .values()
-            .filter(|t| t.state == TorrentState::Completed)
-            .count();
-        let unavailable = map
-            .values()
-            .filter(|t| t.availability == Availability::Unavailable)
-            .count();
-        let errored = map
-            .values()
-            .filter(|t| {
-                t.state == TorrentState::Error && t.availability != Availability::Unavailable
-            })
-            .count();
-        let dl_speed: u64 = map
-            .values()
-            .filter(|t| t.state == TorrentState::Downloading)
-            .map(|t| t.dlspeed)
-            .sum();
-        let downloaded: u64 = map.values().map(|t| t.downloaded).sum();
-        (
-            views,
+    let (mut views, counts, dl_speed, downloaded) = state
+        .torrents
+        .read(|ts| {
+            let map: Vec<&Torrent> = ts.collect();
+            let views: Vec<TorrentView> =
+                map.iter().copied().map(TorrentView::from_torrent).collect();
+            let total = map.len();
+            let downloading = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Downloading)
+                .count();
+            let fetching = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Fetching)
+                .count();
+            let queued = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Queued)
+                .count();
+            let paused = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Paused)
+                .count();
+            let completed = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Completed)
+                .count();
+            let unavailable = map
+                .iter()
+                .filter(|t| t.availability == Availability::Unavailable)
+                .count();
+            let errored = map
+                .iter()
+                .filter(|t| {
+                    t.state == TorrentState::Error && t.availability != Availability::Unavailable
+                })
+                .count();
+            let dl_speed: u64 = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Downloading)
+                .map(|t| t.dlspeed)
+                .sum();
+            let downloaded: u64 = map.iter().map(|t| t.downloaded).sum();
             (
-                total,
-                downloading,
-                fetching,
-                queued,
-                paused,
-                completed,
-                unavailable,
-                errored,
-            ),
-            dl_speed,
-            downloaded,
-        )
-    };
+                views,
+                (
+                    total,
+                    downloading,
+                    fetching,
+                    queued,
+                    paused,
+                    completed,
+                    unavailable,
+                    errored,
+                ),
+                dl_speed,
+                downloaded,
+            )
+        })
+        .await;
     views.sort_by(|a, b| {
         b.torrent
             .added_on
@@ -802,7 +806,7 @@ mod tests {
     }
 
     async fn insert(app: &TestApp, t: Torrent) {
-        app.state.torrents.write().await.insert(t.hash.clone(), t);
+        app.state.torrents.insert(t).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1453,7 +1457,7 @@ mod tests {
         assert_eq!(v["added"], 1);
         assert_eq!(v["hashes"][0], h1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 0);
-        let t = app.state.snapshot(&h1).await.unwrap();
+        let t = app.state.torrents.get(&h1).await.unwrap();
         assert_eq!(t.save_path, tv_dir);
         assert_eq!(t.category, "tv");
         assert_eq!(t.tags, "a, b");
@@ -1475,7 +1479,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["added"], 1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 1);
-        let t = app.state.snapshot(&h2).await.unwrap();
+        let t = app.state.torrents.get(&h2).await.unwrap();
         assert!(t.paused);
         assert_eq!(t.state, TorrentState::Paused);
 
@@ -1549,7 +1553,7 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["ok"], true);
         assert_eq!(
-            app.state.snapshot(&hash).await.unwrap().state,
+            app.state.torrents.get(&hash).await.unwrap().state,
             TorrentState::Queued
         );
 

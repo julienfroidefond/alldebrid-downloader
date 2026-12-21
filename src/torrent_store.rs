@@ -145,7 +145,11 @@ impl TorrentStore {
 
     /// Mutation gardée par uid, persistée immédiatement. `None` si le torrent
     /// n'existe plus ou a été recréé depuis l'obtention du handle.
-    pub async fn update<R>(&self, h: &TorrentHandle, f: impl FnOnce(&mut Torrent) -> R) -> Option<R> {
+    pub async fn update<R>(
+        &self,
+        h: &TorrentHandle,
+        f: impl FnOnce(&mut Torrent) -> R,
+    ) -> Option<R> {
         let r = self.mutate(h, f).await?;
         self.persist().await;
         Some(r)
@@ -161,15 +165,32 @@ impl TorrentStore {
         self.mutate(h, f).await
     }
 
-    /// Mutation de tous les torrents, persistée au prochain `flush`.
-    /// La fermeture ne doit pas modifier le hash.
-    pub async fn update_all(&self, mut f: impl FnMut(&mut Torrent)) {
+    /// Mutation de tous les torrents, persistée au prochain `flush`. La
+    /// fermeture renvoie `true` si elle a modifié le torrent (seules ces
+    /// modifications déclenchent une écriture) et ne doit pas changer le hash.
+    pub async fn update_all(&self, mut f: impl FnMut(&mut Torrent) -> bool) {
         let mut map = self.map.write().await;
+        let mut changed = false;
         for t in map.values_mut() {
+            if f(t) {
+                t.refresh_totals();
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
+    /// Modification directe d'un torrent par hash, sans garde uid ni
+    /// persistance : réservée à la préparation des tests.
+    #[cfg(test)]
+    pub async fn edit(&self, hash: &str, f: impl FnOnce(&mut Torrent)) {
+        let mut map = self.map.write().await;
+        if let Some(t) = map.get_mut(hash) {
             f(t);
             t.refresh_totals();
         }
-        self.mark_dirty();
     }
 
     /// Écrit la table si elle a été modifiée depuis la dernière écriture.
@@ -247,7 +268,12 @@ mod tests {
         store.remove("h").await.unwrap();
         let new = store.insert(torrent("h", "uid-2")).await;
 
-        assert!(store.update(&old, |t| t.name = "stale".into()).await.is_none());
+        assert!(
+            store
+                .update(&old, |t| t.name = "stale".into())
+                .await
+                .is_none()
+        );
         assert!(
             store
                 .update_deferred(&old, |t| t.name = "stale".into())
@@ -256,7 +282,10 @@ mod tests {
         );
         assert_eq!(store.get("h").await.unwrap().name, "h");
 
-        assert_eq!(store.update(&new, |t| t.name.clone()).await, Some("h".into()));
+        assert_eq!(
+            store.update(&new, |t| t.name.clone()).await,
+            Some("h".into())
+        );
         assert_eq!(store.handle("h").await, Some(new));
         assert!(store.handle("absent").await.is_none());
     }
@@ -287,7 +316,10 @@ mod tests {
         assert_eq!(store.get("h").await.unwrap().size, 150);
 
         store
-            .update_all(|t| t.files[0].downloaded = 100)
+            .update_all(|t| {
+                t.files[0].downloaded = 100;
+                true
+            })
             .await;
         assert_eq!(store.get("h").await.unwrap().downloaded, 100);
     }
@@ -316,12 +348,20 @@ mod tests {
 
         // Mutation fréquente : rien n'est écrit avant le flush.
         store.update_deferred(&h, |t| t.tags = "a".into()).await;
-        store.update_all(|t| t.name = "renamed".into()).await;
+        store
+            .update_all(|t| {
+                t.name = "renamed".into();
+                true
+            })
+            .await;
         let before = open(&dir).get("h").await.unwrap();
         assert_eq!(before.tags, "");
         assert_eq!(before.name, "h");
         store.flush().await;
         let after = open(&dir).get("h").await.unwrap();
+        // Rien de modifié : aucune écriture (la copie sur disque reste intacte).
+        store.update_all(|_| false).await;
+        assert!(!store.dirty.load(Ordering::SeqCst));
         assert_eq!(after.tags, "a");
         assert_eq!(after.name, "renamed");
 
