@@ -335,6 +335,7 @@ pub async fn preferences(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 pub async fn set_preferences(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(raw) = form.get("json") else {
@@ -359,14 +360,27 @@ pub async fn set_preferences(
             .map(str::to_string),
         ..Default::default()
     };
-    let changed = match state.config.apply(patch).await {
-        Ok(changes) => changes.changed,
+    let changes = match state.config.apply(patch).await {
+        Ok(changes) => changes,
         Err(e) => {
             state.log("ERROR", e.to_string());
-            false
+            return ok_text("Ok.");
         }
     };
-    if changed {
+    // Comme côté interface web : un changement d'identifiant révoque toutes les
+    // sessions sauf celle de l'appelant (aucune si l'appel est authentifié en Basic).
+    if changes.credentials_changed {
+        let current = cookie_value(&headers, "SID");
+        state
+            .sessions
+            .revoke_other_sessions(current.as_deref())
+            .await;
+        state.log(
+            "INFO",
+            "Identifiants de connexion modifiés via l'API qBittorrent : les autres sessions ont été révoquées",
+        );
+    }
+    if changes.changed {
         state.log("INFO", "Préférences mises à jour via l'API qBittorrent");
         state.notify_worker();
     }
@@ -1166,6 +1180,59 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_preferences_username_change_revokes_other_sessions() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let current = login(&router).await;
+        let other = login(&router).await;
+        assert_ne!(current, other);
+
+        let set_prefs = |cookie: String, body: String| {
+            let router = router.clone();
+            async move {
+                send(
+                    &router,
+                    post_form(
+                        "/api/v2/app/setPreferences",
+                        Some(&cookie),
+                        &[("json", &body)],
+                    ),
+                )
+                .await
+            }
+        };
+        let status_of = |cookie: String| {
+            let router = router.clone();
+            async move {
+                send(&router, get_req("/api/v2/app/version", Some(&cookie)))
+                    .await
+                    .status()
+            }
+        };
+
+        // Un changement sans identifiant ne révoque rien.
+        let resp = set_prefs(current.clone(), json!({"start_paused": true}).to_string()).await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(status_of(other.clone()).await, StatusCode::OK);
+
+        // Changement d'identifiant : l'appelant reste connecté, l'autre session est révoquée.
+        let resp = set_prefs(
+            current.clone(),
+            json!({"web_ui_username": "boss"}).to_string(),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(status_of(current.clone()).await, StatusCode::OK);
+        assert_eq!(status_of(other).await, StatusCode::FORBIDDEN);
+        let logs = app.state.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter()
+                .any(|l| l.message.contains("API qBittorrent : les autres sessions"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
