@@ -7,7 +7,6 @@ use crate::state::{AppState, DownloadControl};
 use crate::torrent_store::TorrentHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -160,7 +159,6 @@ async fn mark_missing_tick(state: &Arc<AppState>, h: &TorrentHandle) {
             "WARN",
             format!("Torrent introuvable chez AllDebrid : « {name} » (expiré ou supprimé)"),
         );
-        state.notify_worker();
     }
 }
 
@@ -238,8 +236,8 @@ async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetSta
             format!("Torrent indisponible ou en erreur « {name} » : {msg}"),
         );
     }
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    state.notify_worker();
+    // Pas de réveil explicite : appelé par la boucle, qui enchaîne sur
+    // `fetch_pending_files` puis `schedule` dans la même itération.
 }
 
 async fn fetch_pending_files(state: &Arc<AppState>) {
@@ -305,8 +303,6 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
                             t.name, file_count, selected_count
                         ),
                     );
-                    state.rid.fetch_add(1, Ordering::Relaxed);
-                    state.notify_worker();
                 }
             }
             Err(e) => {
@@ -336,7 +332,6 @@ async fn fail_files_fetch(state: &Arc<AppState>, t: &Torrent, msg: String) {
         "WARN",
         format!("Torrent indisponible « {} » : {msg}", t.name),
     );
-    state.notify_worker();
 }
 
 async fn schedule(state: &Arc<AppState>) {
@@ -397,7 +392,6 @@ async fn schedule(state: &Arc<AppState>) {
         );
         spawn_download(state.clone(), h, token.clone(), control_id, cancel);
         state.log("INFO", format!("Démarrage du téléchargement : {name}"));
-        state.rid.fetch_add(1, Ordering::Relaxed);
     }
 }
 

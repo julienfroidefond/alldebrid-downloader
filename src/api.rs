@@ -13,7 +13,6 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     let authed = is_authenticated(&state, &headers).await;
@@ -474,7 +473,8 @@ pub async fn settings_update(
         }
     }
     state.log("INFO", "Réglages mis à jour");
-    state.rid.fetch_add(1, Ordering::Relaxed);
+    // Les catégories font partie de `sync/maindata` : nouvelle révision.
+    state.torrents.touch();
     state.notify_worker();
     Json(build_settings(&state).await)
 }
