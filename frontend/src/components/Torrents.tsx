@@ -6,14 +6,11 @@ import {
   api,
   byPriority,
   bytesParts,
-  cloudProgress,
   copyText,
   fmtBytes,
   fmtDate,
   fmtDuration,
   fmtSpeed,
-  isExtracting,
-  localProgress,
   phaseLabel,
   phaseOf,
   plural,
@@ -470,9 +467,9 @@ function Row({
 }) {
   const phase = phaseOf(t);
   const size = sizeOf(t);
-  const cloud = cloudProgress(t);
-  const local = localProgress(t);
-  const extracting = isExtracting(t);
+  const cloud = t.cloud_progress;
+  const local = t.progress || 0;
+  const extracting = t.extracting;
 
   return (
     <motion.article
@@ -588,7 +585,7 @@ function RowMeta({ t, phase, size, autoRetry }: { t: Torrent; phase: Phase; size
     );
   }
   if (phase === "local") {
-    if (isExtracting(t)) {
+    if (t.extracting) {
       return (
         <>
           <span>{t.stage?.replace(/^AllDebrid : /, "") || "Décompression des archives…"}</span>

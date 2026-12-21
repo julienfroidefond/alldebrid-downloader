@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Torrent } from "./types";
+import type { Phase, Torrent } from "./types";
 
 const nf = (digits: number) =>
   new Intl.NumberFormat("fr-FR", { maximumFractionDigits: digits });
@@ -96,17 +96,9 @@ export const postForm = (path: string, data: Record<string, string>) =>
 /* Torrent domain helpers                                                     */
 /* -------------------------------------------------------------------------- */
 
-/** Where a torrent sits in the pipeline: AllDebrid (cloud) → disk (local). */
-export type Phase = "cloud" | "local" | "waiting" | "paused" | "done" | "problem";
+export type { Phase };
 
-export function phaseOf(t: Torrent): Phase {
-  if (t.state === "completed") return "done";
-  if (t.state === "error") return "problem";
-  if (t.state === "paused") return "paused";
-  if (t.state === "downloading") return "local";
-  if (t.state === "fetching") return "cloud";
-  return "waiting";
-}
+export const phaseOf = (t: Torrent): Phase => t.phase;
 
 export const phaseLabel: Record<Phase, string> = {
   cloud: "Chez AllDebrid",
@@ -129,20 +121,7 @@ export const byPriority = (a: Torrent, b: Torrent) =>
   phaseOrder[phaseOf(a)] - phaseOrder[phaseOf(b)] ||
   (b.added_on || 0) - (a.added_on || 0);
 
-export const sizeOf = (t: Torrent) => t.size || t.total_size || 0;
-
-/** Progress of the AllDebrid side (0–1), when known. */
-export const cloudProgress = (t: Torrent) => {
-  if (t.ad_ready || t.state === "downloading" || t.state === "completed") return 1;
-  const total = t.total_size || 0;
-  return total > 0 ? Math.min(1, (t.ad_downloaded || 0) / total) : 0;
-};
-export const localProgress = (t: Torrent) =>
-  t.state === "completed" ? 1 : Math.min(1, t.progress || 0);
-
-/** Archive extraction is a processing phase, not a byte-progress phase. */
-export const isExtracting = (t: Torrent) =>
-  /extraction|décompression/i.test(`${t.stage || ""} ${t.ad_status || ""}`);
+export const sizeOf = (t: Torrent) => t.effective_size || 0;
 
 /* -------------------------------------------------------------------------- */
 /* Hooks                                                                       */

@@ -1,8 +1,10 @@
 use crate::alldebrid::{AdMagnetStatus, magnet_error_message};
 use crate::downloader::spawn_download;
+use crate::files_plan::{apply_file_selection, flatten_ad_files, plan_paths};
 use crate::model::{Availability, Torrent, TorrentState, now};
-use crate::ops::{apply_file_selection, flatten_ad_files, plan_paths, retry_torrent};
+use crate::ops::retry_torrent;
 use crate::state::{AppState, DownloadControl};
+use crate::torrent_store::TorrentHandle;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -13,8 +15,7 @@ use uuid::Uuid;
 pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
     let token = state.config.read().await.alldebrid_token.trim().to_string();
     if token.is_empty() {
-        *state.alldebrid_user.write().await = None;
-        *state.alldebrid_user_error.write().await = None;
+        state.ad_account.clear_user();
         return;
     }
     let ad = state.alldebrid(token);
@@ -32,13 +33,12 @@ pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
                     }
                 ),
             );
-            *state.alldebrid_user.write().await = Some(user);
-            *state.alldebrid_user_error.write().await = None;
+            state.ad_account.set_user(Ok(user));
         }
         Err(e) => {
             let msg = e.to_string();
             state.log("WARN", format!("Connexion AllDebrid impossible : {msg}"));
-            *state.alldebrid_user_error.write().await = Some(msg);
+            state.ad_account.set_user(Err(msg));
         }
     }
 }
@@ -68,7 +68,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
         last_tick = now_inst;
         update_speeds(&state, dt, &mut last_downloaded).await;
         if last_save.elapsed() >= Duration::from_secs(2) {
-            state.save().await;
+            state.torrents.flush().await;
             last_save = Instant::now();
         }
         if last_stats_sample.elapsed() >= Duration::from_secs(10) {
@@ -87,10 +87,10 @@ async fn poll_ad(state: &Arc<AppState>) {
     if token.is_empty() {
         return;
     }
-    let targets: Vec<Torrent> = {
-        let map = state.torrents.read().await;
-        map.values()
-            .filter(|t| {
+    let targets: Vec<Torrent> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| {
                 t.alldebrid_id.is_some()
                     && !t.ad_ready
                     && matches!(
@@ -103,14 +103,15 @@ async fn poll_ad(state: &Arc<AppState>) {
             })
             .cloned()
             .collect()
-    };
+        })
+        .await;
     if targets.is_empty() {
         return;
     }
     let ad = state.alldebrid(token);
     let statuses = match ad.magnet_status_all().await {
         Ok(list) => {
-            state.clear_ad_error();
+            state.ad_account.clear_error();
             list
         }
         Err(e) => {
@@ -123,22 +124,23 @@ async fn poll_ad(state: &Arc<AppState>) {
         let Some(id) = target.alldebrid_id else {
             continue;
         };
+        let h = TorrentHandle::of(&target);
         if let Some(st) = by_id.get(&id) {
-            apply_status(state, &target.hash, &target.uid, st).await;
+            apply_status(state, &h, st).await;
             continue;
         }
         // Fallback : requête individuelle pour éviter un faux négatif.
         match ad.magnet_status(id).await {
             Ok(Some(st)) => {
-                apply_status(state, &target.hash, &target.uid, &st).await;
-                state.clear_ad_error();
+                apply_status(state, &h, &st).await;
+                state.ad_account.clear_error();
             }
             Ok(None) => {
-                mark_missing_tick(state, &target.hash, &target.uid).await;
+                mark_missing_tick(state, &h).await;
             }
             Err(e) => {
                 if e.code == "MAGNET_INVALID_ID" {
-                    mark_missing_tick(state, &target.hash, &target.uid).await;
+                    mark_missing_tick(state, &h).await;
                 } else {
                     state.log_once_ad_error(&e.to_string());
                 }
@@ -147,119 +149,82 @@ async fn poll_ad(state: &Arc<AppState>) {
     }
 }
 
-async fn mark_missing_tick(state: &Arc<AppState>, hash: &str, uid: &str) {
-    let mut map = state.torrents.write().await;
-    let Some(t) = map.get_mut(hash) else { return };
-    if t.uid != uid {
-        return;
-    }
-    t.missing_ticks = t.missing_ticks.saturating_add(1);
-    if t.missing_ticks >= 3 && t.state != TorrentState::Error && !t.ad_ready {
-        t.state = TorrentState::Error;
-        t.availability = Availability::Unavailable;
-        t.error = Some("Torrent introuvable chez AllDebrid (expiré ou supprimé)".to_string());
-        t.ad_status = "Introuvable".to_string();
-        t.ad_status_code = 15;
-        let name = t.name.clone();
-        drop(map);
+async fn mark_missing_tick(state: &Arc<AppState>, h: &TorrentHandle) {
+    let became_unavailable = state
+        .torrents
+        .update(h, |t| t.missing_tick().then(|| t.name.clone()))
+        .await
+        .flatten();
+    if let Some(name) = became_unavailable {
         state.log(
             "WARN",
             format!("Torrent introuvable chez AllDebrid : « {name} » (expiré ou supprimé)"),
         );
         state.notify_worker();
-        state.save().await;
     }
 }
 
-async fn apply_status(state: &Arc<AppState>, hash: &str, uid: &str, st: &AdMagnetStatus) {
+async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetStatus) {
     let cfg = state.config.read().await.clone();
     let code = st.status_code.unwrap_or(0);
     let status_str = st.status.clone().unwrap_or_default();
-    let mut log_ready: Option<String> = None;
-    let mut log_error: Option<(String, String)> = None;
 
-    {
-        let mut map = state.torrents.write().await;
-        let Some(t) = map.get_mut(hash) else {
-            return;
-        };
-        if t.uid != uid {
-            return;
-        }
-        t.missing_ticks = 0;
-        if let Some(fname) = st.filename.as_deref() {
-            let fname = fname.trim();
-            if !fname.is_empty() && !fname.eq_ignore_ascii_case("noname") {
-                t.name = fname.to_string();
+    let outcome = state
+        .torrents
+        .update_deferred(h, |t| {
+            t.missing_ticks = 0;
+            if let Some(fname) = st.filename.as_deref() {
+                let fname = fname.trim();
+                if !fname.is_empty() && !fname.eq_ignore_ascii_case("noname") {
+                    t.name = fname.to_string();
+                }
             }
-        }
-        if let Some(sz) = st.size
-            && sz > 0
-            && t.files.is_empty()
-        {
-            t.total_size = sz;
-        }
-        if let Some(d) = st.downloaded {
-            t.ad_downloaded = d;
-        }
-        if let Some(sp) = st.download_speed {
-            t.ad_speed = sp;
-        }
-        if let Some(seed) = st.seeders {
-            t.seeders = Some(seed);
-        }
-        t.ad_status = if status_str.trim().is_empty() {
-            format!("Code {code}")
-        } else {
-            status_str.clone()
-        };
-        t.ad_status_code = code;
+            if let Some(sz) = st.size
+                && sz > 0
+                && t.files.is_empty()
+            {
+                t.total_size = sz;
+            }
+            if let Some(d) = st.downloaded {
+                t.ad_downloaded = d;
+            }
+            if let Some(sp) = st.download_speed {
+                t.ad_speed = sp;
+            }
+            if let Some(seed) = st.seeders {
+                t.seeders = Some(seed);
+            }
+            t.ad_status = if status_str.trim().is_empty() {
+                format!("Code {code}")
+            } else {
+                status_str.clone()
+            };
+            t.ad_status_code = code;
 
-        match code {
-            4 => {
-                let was_ready = t.ad_ready;
-                t.ad_ready = true;
-                if t.ready_on.is_none() {
-                    t.ready_on = Some(now());
+            match code {
+                4 => {
+                    let log_ready = t.debrid_ready().then(|| t.name.clone());
+                    (log_ready, None)
                 }
-                t.availability = Availability::Available;
-                t.error = None;
-                if t.state != TorrentState::Paused && t.state != TorrentState::Completed {
-                    t.state = if t.paused {
-                        TorrentState::Paused
-                    } else {
-                        TorrentState::Fetching
-                    };
+                0..=3 => {
+                    t.debrid_downloading();
+                    (None, None)
                 }
-                if !was_ready {
-                    log_ready = Some(t.name.clone());
+                _ => {
+                    let unavailable = matches!(code, 7 | 11 | 14 | 15);
+                    let msg = magnet_error_message(code, status_str.trim());
+                    let retry_at = cfg
+                        .auto_retry_unavailable
+                        .then(|| now() + cfg.auto_retry_interval_secs.max(60) as i64);
+                    t.debrid_failed(msg.clone(), unavailable, retry_at);
+                    (None, Some((t.name.clone(), msg)))
                 }
             }
-            0..=3 => {
-                t.availability = Availability::DebridDownloading;
-                if t.state != TorrentState::Paused && t.state != TorrentState::Completed {
-                    t.state = TorrentState::Fetching;
-                }
-                t.error = None;
-            }
-            _ => {
-                let unavailable = matches!(code, 7 | 11 | 14 | 15);
-                t.availability = if unavailable {
-                    Availability::Unavailable
-                } else {
-                    Availability::Error
-                };
-                t.state = TorrentState::Error;
-                t.dlspeed = 0;
-                let msg = magnet_error_message(code, status_str.trim());
-                t.error = Some(msg.clone());
-                if unavailable && cfg.auto_retry_unavailable && !t.paused {
-                    t.next_retry_at = Some(now() + cfg.auto_retry_interval_secs.max(60) as i64);
-                }
-                log_error = Some((t.name.clone(), msg));
-            }
-        }
-    }
+        })
+        .await;
+    let Some((log_ready, log_error)) = outcome else {
+        return;
+    };
 
     if let Some(name) = log_ready {
         state.log(
@@ -283,10 +248,10 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
     if token.is_empty() {
         return;
     }
-    let targets: Vec<Torrent> = {
-        let map = state.torrents.read().await;
-        map.values()
-            .filter(|t| {
+    let targets: Vec<Torrent> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| {
                 t.ad_ready
                     && !t.files_fetched
                     && matches!(
@@ -299,7 +264,8 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
             })
             .cloned()
             .collect()
-    };
+        })
+        .await;
     if targets.is_empty() {
         return;
     }
@@ -320,46 +286,17 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
                     continue;
                 }
                 apply_file_selection(&mut files, &cfg.allowed_extensions, cfg.exclude_samples);
-                let total_size: u64 = files.iter().map(|f| f.size).sum();
-                let mut selected_size: u64 =
-                    files.iter().filter(|f| f.selected).map(|f| f.size).sum();
-                if selected_size == 0 && total_size > 0 {
-                    selected_size = total_size;
-                }
                 let file_count = files.len();
                 let selected_count = files.iter().filter(|f| f.selected).count();
                 let (base_dir, content_path) = plan_paths(&t.save_path, &t.name, &t.hash, &files);
-                let mut applied = false;
-                {
-                    let mut map = state.torrents.write().await;
-                    if let Some(cur) = map.get_mut(&t.hash)
-                        && cur.uid == t.uid
-                    {
-                        cur.files = files;
-                        cur.files_fetched = true;
-                        cur.total_size = if total_size > 0 {
-                            total_size
-                        } else {
-                            cur.total_size
-                        };
-                        cur.size = if selected_size > 0 {
-                            selected_size
-                        } else {
-                            cur.total_size
-                        };
-                        cur.base_dir = base_dir;
-                        cur.content_path = content_path;
-                        cur.availability = Availability::Available;
-                        cur.error = None;
-                        cur.downloaded = 0;
-                        cur.state = if cur.paused {
-                            TorrentState::Paused
-                        } else {
-                            TorrentState::Queued
-                        };
-                        applied = true;
-                    }
-                }
+                // Tailles totale et sélectionnée recalculées par le registre.
+                let applied = state
+                    .torrents
+                    .update_deferred(&TorrentHandle::of(&t), |cur| {
+                        cur.files_ready(files, base_dir, content_path)
+                    })
+                    .await
+                    .is_some();
                 if applied {
                     state.log(
                         "INFO",
@@ -389,16 +326,12 @@ async fn fetch_pending_files(state: &Arc<AppState>) {
 }
 
 async fn fail_files_fetch(state: &Arc<AppState>, t: &Torrent, msg: String) {
-    {
-        let mut map = state.torrents.write().await;
-        if let Some(cur) = map.get_mut(&t.hash)
-            && cur.uid == t.uid
-        {
-            cur.state = TorrentState::Error;
-            cur.availability = Availability::Unavailable;
-            cur.error = Some(msg.clone());
-        }
-    }
+    state
+        .torrents
+        .update_deferred(&TorrentHandle::of(t), |cur| {
+            cur.mark_unavailable(msg.clone())
+        })
+        .await;
     state.log(
         "WARN",
         format!("Torrent indisponible « {} » : {msg}", t.name),
@@ -411,92 +344,86 @@ async fn schedule(state: &Arc<AppState>) {
     let max = cfg.max_concurrent_downloads.clamp(1, 20);
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
-        let has_direct_job = state.torrents.read().await.values().any(|t| {
-            t.state == TorrentState::Queued
-                && !t.paused
-                && t.ad_ready
-                && t.files_fetched
-                && !t.files.is_empty()
-                && t.files.iter().all(|file| file.link_via == "direct")
-        });
+        let has_direct_job = state
+            .torrents
+            .read(|mut ts| {
+                ts.any(|t| {
+                    t.state == TorrentState::Queued
+                        && !t.paused
+                        && t.ad_ready
+                        && t.files_fetched
+                        && !t.files.is_empty()
+                        && t.files.iter().all(|file| file.link_via == "direct")
+                })
+            })
+            .await;
         if !has_direct_job {
             return;
         }
     }
-    let mut candidates: Vec<(i64, String, String, String)> = {
-        let map = state.torrents.read().await;
-        map.values()
-            .filter(|t| {
-                t.state == TorrentState::Queued && !t.paused && t.ad_ready && t.files_fetched
-            })
-            .map(|t| (t.added_on, t.hash.clone(), t.uid.clone(), t.name.clone()))
-            .collect()
-    };
+    let mut candidates: Vec<(i64, TorrentHandle, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| t.can_start())
+                .map(|t| (t.added_on, TorrentHandle::of(t), t.name.clone()))
+                .collect()
+        })
+        .await;
     candidates.sort_by_key(|c| c.0);
 
-    for (_, hash, uid, name) in candidates {
+    for (_, h, name) in candidates {
         if state.controls.lock().unwrap().len() >= max {
             break;
         }
-        if state.controls.lock().unwrap().contains_key(&hash) {
+        if state.controls.lock().unwrap().contains_key(h.hash()) {
             continue;
         }
-        let mut map = state.torrents.write().await;
-        let Some(t) = map.get_mut(&hash) else {
-            continue;
-        };
-        if t.uid != uid
-            || t.state != TorrentState::Queued
-            || t.paused
-            || !t.ad_ready
-            || !t.files_fetched
-        {
+        let started = state
+            .torrents
+            .update_deferred(&h, Torrent::start_downloading)
+            .await
+            .unwrap_or(false);
+        if !started {
             continue;
         }
-        t.state = TorrentState::Downloading;
-        t.error = None;
-        t.dlspeed = 0;
-        t.last_activity = now();
         let cancel = CancellationToken::new();
         let control_id = Uuid::new_v4();
         state.controls.lock().unwrap().insert(
-            hash.clone(),
+            h.hash().to_string(),
             DownloadControl {
                 id: control_id,
                 cancel: cancel.clone(),
             },
         );
-        drop(map);
-        spawn_download(
-            state.clone(),
-            hash.clone(),
-            uid,
-            token.clone(),
-            control_id,
-            cancel,
-        );
+        spawn_download(state.clone(), h, token.clone(), control_id, cancel);
         state.log("INFO", format!("Démarrage du téléchargement : {name}"));
         state.rid.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 async fn update_speeds(state: &Arc<AppState>, dt: f64, last: &mut HashMap<String, u64>) {
-    let mut map = state.torrents.write().await;
     let mut active_hashes: HashSet<String> = HashSet::new();
-    for (hash, t) in map.iter_mut() {
-        if t.state == TorrentState::Downloading && !t.paused {
-            active_hashes.insert(hash.clone());
-            let prev = last.get(hash).copied().unwrap_or(t.downloaded);
-            let delta = t.downloaded.saturating_sub(prev);
-            t.dlspeed = ((delta as f64) / dt).round() as u64;
-            if delta > 0 {
-                t.last_activity = now();
+    state
+        .torrents
+        .update_all(|t| {
+            if t.state == TorrentState::Downloading && !t.paused {
+                active_hashes.insert(t.hash.clone());
+                let prev = last.get(&t.hash).copied().unwrap_or(t.downloaded);
+                let delta = t.downloaded.saturating_sub(prev);
+                t.dlspeed = ((delta as f64) / dt).round() as u64;
+                if delta > 0 {
+                    t.last_activity = now();
+                }
+                last.insert(t.hash.clone(), t.downloaded);
+                true
+            } else if t.dlspeed != 0 {
+                t.dlspeed = 0;
+                true
+            } else {
+                false
             }
-            last.insert(hash.clone(), t.downloaded);
-        } else if t.dlspeed != 0 {
-            t.dlspeed = 0;
-        }
-    }
+        })
+        .await;
     last.retain(|h, _| active_hashes.contains(h));
 }
 
@@ -506,10 +433,10 @@ async fn auto_retry(state: &Arc<AppState>) {
         return;
     }
     let now_ts = now();
-    let due: Vec<(String, String)> = {
-        let map = state.torrents.read().await;
-        map.values()
-            .filter(|t| {
+    let due: Vec<(String, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| {
                 t.availability == Availability::Unavailable
                     && !t.paused
                     && t.state == TorrentState::Error
@@ -517,16 +444,19 @@ async fn auto_retry(state: &Arc<AppState>) {
             })
             .map(|t| (t.hash.clone(), t.name.clone()))
             .collect()
-    };
+        })
+        .await;
     for (hash, name) in due {
         match retry_torrent(state, &hash).await {
             Ok(()) => state.log("INFO", format!("Nouvelle tentative automatique : {name}")),
             Err(e) => {
-                let mut map = state.torrents.write().await;
-                if let Some(t) = map.get_mut(&hash) {
-                    t.next_retry_at = Some(now() + cfg.auto_retry_interval_secs.max(60) as i64);
+                if let Some(h) = state.torrents.handle(&hash).await {
+                    let retry_at = now() + cfg.auto_retry_interval_secs.max(60) as i64;
+                    state
+                        .torrents
+                        .update_deferred(&h, |t| t.next_retry_at = Some(retry_at))
+                        .await;
                 }
-                drop(map);
                 state.log(
                     "WARN",
                     format!("Nouvelle tentative automatique impossible pour « {name} » : {e}"),
@@ -571,7 +501,7 @@ mod tests {
     }
 
     async fn insert(app: &TestApp, t: Torrent) {
-        app.state.torrents.write().await.insert(t.hash.clone(), t);
+        app.state.torrents.insert(t).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -580,22 +510,23 @@ mod tests {
         let app = TestApp::new(&mock).await;
 
         refresh_alldebrid_user(&app.state).await;
-        let user = app.state.alldebrid_user.read().await.clone().unwrap();
+        let (user, err) = app.state.ad_account.user_status();
+        let user = user.unwrap();
         assert_eq!(user.username, "mockuser");
         assert!(user.is_premium);
-        assert!(app.state.alldebrid_user_error.read().await.is_none());
+        assert!(err.is_none());
 
         mock.with_inner(|s| {
             s.user_error = Some(("AUTH_BLOCKED".into(), "email verification".into()));
         });
         refresh_alldebrid_user(&app.state).await;
-        let err = app.state.alldebrid_user_error.read().await.clone().unwrap();
-        assert!(err.contains("email verification"));
+        let (user, err) = app.state.ad_account.user_status();
+        assert!(err.unwrap().contains("email verification"));
+        assert_eq!(user.unwrap().username, "mockuser");
 
         app.state.config.write().await.alldebrid_token.clear();
         refresh_alldebrid_user(&app.state).await;
-        assert!(app.state.alldebrid_user.read().await.is_none());
-        assert!(app.state.alldebrid_user_error.read().await.is_none());
+        assert!(matches!(app.state.ad_account.user_status(), (None, None)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -609,8 +540,13 @@ mod tests {
         insert(&app, t).await;
 
         // Code 1 : téléchargement côté AllDebrid
-        apply_status(&app.state, &"1".repeat(40), "uid-1", &status(100, 1)).await;
-        let cur = app.state.snapshot(&"1".repeat(40)).await.unwrap();
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("1".repeat(40), "uid-1"),
+            &status(100, 1),
+        )
+        .await;
+        let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
         assert_eq!(cur.name, "new-name");
         assert_eq!(cur.total_size, 999);
         assert_eq!(cur.ad_downloaded, 123);
@@ -623,18 +559,36 @@ mod tests {
         assert!(!cur.ad_ready);
 
         // UID obsolète : aucune modification
-        apply_status(&app.state, &"1".repeat(40), "autre-uid", &status(100, 4)).await;
-        assert!(!app.state.snapshot(&"1".repeat(40)).await.unwrap().ad_ready);
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("1".repeat(40), "autre-uid"),
+            &status(100, 4),
+        )
+        .await;
+        assert!(
+            !app.state
+                .torrents
+                .get(&"1".repeat(40))
+                .await
+                .unwrap()
+                .ad_ready
+        );
 
         // Code 4 : prêt, mais en pause on reste en pause
-        {
-            let mut map = app.state.torrents.write().await;
-            let t = map.get_mut(&"1".repeat(40)).unwrap();
-            t.paused = true;
-            t.state = TorrentState::Paused;
-        }
-        apply_status(&app.state, &"1".repeat(40), "uid-1", &status(100, 4)).await;
-        let cur = app.state.snapshot(&"1".repeat(40)).await.unwrap();
+        app.state
+            .torrents
+            .edit(&"1".repeat(40), |t| {
+                t.paused = true;
+                t.state = TorrentState::Paused;
+            })
+            .await;
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("1".repeat(40), "uid-1"),
+            &status(100, 4),
+        )
+        .await;
+        let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
         assert!(cur.ad_ready);
         assert_eq!(cur.availability, Availability::Available);
         assert_eq!(cur.state, TorrentState::Paused);
@@ -653,8 +607,13 @@ mod tests {
         t.alldebrid_id = Some(200);
         t.state = TorrentState::Fetching;
         insert(&app, t).await;
-        apply_status(&app.state, &"2".repeat(40), "uid-2", &status(200, 15)).await;
-        let cur = app.state.snapshot(&"2".repeat(40)).await.unwrap();
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("2".repeat(40), "uid-2"),
+            &status(200, 15),
+        )
+        .await;
+        let cur = app.state.torrents.get(&"2".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
         assert_eq!(cur.availability, Availability::Unavailable);
         assert!(cur.error.as_deref().unwrap().contains("aucun pair"));
@@ -665,16 +624,26 @@ mod tests {
         t3.alldebrid_id = Some(300);
         t3.state = TorrentState::Fetching;
         insert(&app, t3).await;
-        apply_status(&app.state, &"3".repeat(40), "uid-3", &status(300, 9)).await;
-        let cur = app.state.snapshot(&"3".repeat(40)).await.unwrap();
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("3".repeat(40), "uid-3"),
+            &status(300, 9),
+        )
+        .await;
+        let cur = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
         assert_eq!(cur.availability, Availability::Error);
         assert!(cur.error.is_some());
         assert!(cur.next_retry_at.is_none());
 
         // Code 0..3 remet l'erreur à zéro et repasse en préparation.
-        apply_status(&app.state, &"3".repeat(40), "uid-3", &status(300, 2)).await;
-        let cur = app.state.snapshot(&"3".repeat(40)).await.unwrap();
+        apply_status(
+            &app.state,
+            &TorrentHandle::new("3".repeat(40), "uid-3"),
+            &status(300, 2),
+        )
+        .await;
+        let cur = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Fetching);
         assert_eq!(cur.availability, Availability::DebridDownloading);
         assert!(cur.error.is_none());
@@ -690,23 +659,24 @@ mod tests {
         t.state = TorrentState::Fetching;
         insert(&app, t).await;
 
-        mark_missing_tick(&app.state, &"4".repeat(40), "uid-4").await;
-        mark_missing_tick(&app.state, &"4".repeat(40), "uid-4").await;
-        let cur = app.state.snapshot(&"4".repeat(40)).await.unwrap();
+        mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
+        mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
+        let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Fetching);
         assert_eq!(cur.missing_ticks, 2);
 
-        mark_missing_tick(&app.state, &"4".repeat(40), "uid-4").await;
-        let cur = app.state.snapshot(&"4".repeat(40)).await.unwrap();
+        mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "uid-4")).await;
+        let cur = app.state.torrents.get(&"4".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
         assert_eq!(cur.availability, Availability::Unavailable);
         assert!(cur.error.as_deref().unwrap().contains("introuvable"));
 
         // UID différent : ignoré.
-        mark_missing_tick(&app.state, &"4".repeat(40), "other").await;
+        mark_missing_tick(&app.state, &TorrentHandle::new("4".repeat(40), "other")).await;
         assert_eq!(
             app.state
-                .snapshot(&"4".repeat(40))
+                .torrents
+                .get(&"4".repeat(40))
                 .await
                 .unwrap()
                 .missing_ticks,
@@ -747,7 +717,7 @@ mod tests {
         insert(&app, paused).await;
 
         fetch_pending_files(&app.state).await;
-        let cur = app.state.snapshot(&"5".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"5".repeat(40)).await.unwrap();
         assert!(cur.files_fetched);
         assert_eq!(cur.files.len(), 3);
         assert_eq!(cur.files.iter().filter(|f| f.selected).count(), 2);
@@ -763,7 +733,7 @@ mod tests {
         assert_eq!(cur.state, TorrentState::Queued);
         assert_eq!(cur.availability, Availability::Available);
 
-        let cur_paused = app.state.snapshot(&"6".repeat(40)).await.unwrap();
+        let cur_paused = app.state.torrents.get(&"6".repeat(40)).await.unwrap();
         assert!(cur_paused.files_fetched);
         assert_eq!(cur_paused.state, TorrentState::Paused);
 
@@ -776,7 +746,7 @@ mod tests {
         bad.state = TorrentState::Fetching;
         insert(&app, bad).await;
         fetch_pending_files(&app.state).await;
-        let cur = app.state.snapshot(&"7".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"7".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
         assert_eq!(cur.availability, Availability::Unavailable);
         assert!(cur.error.as_deref().unwrap().contains("introuvable"));
@@ -793,7 +763,8 @@ mod tests {
         fetch_pending_files(&app.state).await;
         assert!(
             !app.state
-                .snapshot(&"8".repeat(40))
+                .torrents
+                .get(&"8".repeat(40))
                 .await
                 .unwrap()
                 .files_fetched
@@ -877,26 +848,26 @@ mod tests {
         // fast CI worker. Both states prove that the oldest queued torrent
         // was selected and started; the completion path is checked below.
         assert!(matches!(
-            app.state.snapshot(&"a".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"a".repeat(40)).await.unwrap().state,
             TorrentState::Downloading | TorrentState::Completed
         ));
         assert_eq!(
-            app.state.snapshot(&"b".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"b".repeat(40)).await.unwrap().state,
             TorrentState::Queued
         );
         assert_eq!(
-            app.state.snapshot(&"c".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"c".repeat(40)).await.unwrap().state,
             TorrentState::Paused
         );
         assert_eq!(
-            app.state.snapshot(&"d".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"d".repeat(40)).await.unwrap().state,
             TorrentState::Queued
         );
 
         // Attendre la fin du premier téléchargement.
         let mut first_done = false;
         for _ in 0..300 {
-            let st = app.state.snapshot(&"a".repeat(40)).await.unwrap();
+            let st = app.state.torrents.get(&"a".repeat(40)).await.unwrap();
             if st.state == TorrentState::Completed && app.state.controls.lock().unwrap().is_empty()
             {
                 first_done = true;
@@ -910,13 +881,13 @@ mod tests {
         schedule(&app.state).await;
         // As above, a fast worker may finish the second download before the
         // scheduler call returns. Its completed state is equally valid here.
-        let second = app.state.snapshot(&"b".repeat(40)).await.unwrap();
+        let second = app.state.torrents.get(&"b".repeat(40)).await.unwrap();
         assert!(
             second.state == TorrentState::Downloading || second.state == TorrentState::Completed
         );
         let mut second_done = false;
         for _ in 0..300 {
-            let st = app.state.snapshot(&"b".repeat(40)).await.unwrap();
+            let st = app.state.torrents.get(&"b".repeat(40)).await.unwrap();
             if st.state == TorrentState::Completed && app.state.controls.lock().unwrap().is_empty()
             {
                 second_done = true;
@@ -926,11 +897,11 @@ mod tests {
         }
         assert!(second_done);
         assert_eq!(
-            app.state.snapshot(&"c".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"c".repeat(40)).await.unwrap().state,
             TorrentState::Paused
         );
         assert_eq!(
-            app.state.snapshot(&"d".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"d".repeat(40)).await.unwrap().state,
             TorrentState::Queued
         );
     }
@@ -948,7 +919,7 @@ mod tests {
         schedule(&app.state).await;
         assert!(app.state.controls.lock().unwrap().is_empty());
         assert_eq!(
-            app.state.snapshot(&"e".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"e".repeat(40)).await.unwrap().state,
             TorrentState::Queued
         );
     }
@@ -965,35 +936,47 @@ mod tests {
 
         update_speeds(&app.state, 2.0, &mut last).await;
         assert_eq!(
-            app.state.snapshot(&"f".repeat(40)).await.unwrap().dlspeed,
+            app.state
+                .torrents
+                .get(&"f".repeat(40))
+                .await
+                .unwrap()
+                .dlspeed,
             0
         );
         assert_eq!(last.get(&"f".repeat(40)), Some(&1000));
 
-        {
-            let mut map = app.state.torrents.write().await;
-            let t = map.get_mut(&"f".repeat(40)).unwrap();
-            t.downloaded = 3000;
-            t.last_activity = 0;
-        }
+        app.state
+            .torrents
+            .edit(&"f".repeat(40), |t| {
+                t.downloaded = 3000;
+                t.last_activity = 0;
+            })
+            .await;
         update_speeds(&app.state, 2.0, &mut last).await;
-        let cur = app.state.snapshot(&"f".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"f".repeat(40)).await.unwrap();
         assert_eq!(cur.dlspeed, 1000);
         assert!(cur.last_activity > 0);
         assert_eq!(last.get(&"f".repeat(40)), Some(&3000));
 
         update_speeds(&app.state, 1.0, &mut last).await;
         assert_eq!(
-            app.state.snapshot(&"f".repeat(40)).await.unwrap().dlspeed,
+            app.state
+                .torrents
+                .get(&"f".repeat(40))
+                .await
+                .unwrap()
+                .dlspeed,
             0
         );
 
-        {
-            let mut map = app.state.torrents.write().await;
-            let t = map.get_mut(&"f".repeat(40)).unwrap();
-            t.state = TorrentState::Paused;
-            t.downloaded = 4000;
-        }
+        app.state
+            .torrents
+            .edit(&"f".repeat(40), |t| {
+                t.state = TorrentState::Paused;
+                t.downloaded = 4000;
+            })
+            .await;
         update_speeds(&app.state, 1.0, &mut last).await;
         assert!(!last.contains_key(&"f".repeat(40)));
 
@@ -1003,7 +986,12 @@ mod tests {
         insert(&app, done).await;
         update_speeds(&app.state, 1.0, &mut last).await;
         assert_eq!(
-            app.state.snapshot(&"0".repeat(40)).await.unwrap().dlspeed,
+            app.state
+                .torrents
+                .get(&"0".repeat(40))
+                .await
+                .unwrap()
+                .dlspeed,
             0
         );
     }
@@ -1022,7 +1010,7 @@ mod tests {
         t.state = TorrentState::Fetching;
         insert(&app, t).await;
         poll_ad(&app.state).await;
-        let cur = app.state.snapshot(&"a".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"a".repeat(40)).await.unwrap();
         assert!(cur.ad_ready);
         assert_eq!(cur.availability, Availability::Available);
 
@@ -1037,7 +1025,14 @@ mod tests {
         t.state = TorrentState::Fetching;
         insert(&app, t).await;
         poll_ad(&app.state).await;
-        assert!(app.state.snapshot(&"b".repeat(40)).await.unwrap().ad_ready);
+        assert!(
+            app.state
+                .torrents
+                .get(&"b".repeat(40))
+                .await
+                .unwrap()
+                .ad_ready
+        );
 
         // Erreur d'API journalisée une seule fois, puis effacée au retour à la normale.
         mock.with_inner(|s| {
@@ -1050,24 +1045,35 @@ mod tests {
         insert(&app, t).await;
         poll_ad(&app.state).await;
         poll_ad(&app.state).await;
-        assert!(app.state.last_ad_error.lock().unwrap().is_some());
-        let warn_count = app
+        let warns: Vec<String> = app
             .state
             .logs
             .lock()
             .unwrap()
             .iter()
             .filter(|l| l.message.contains("slow down"))
-            .count();
-        assert_eq!(warn_count, 1);
+            .map(|l| l.message.clone())
+            .collect();
+        assert_eq!(warns.len(), 1);
+        // L'erreur est mémorisée : elle ne serait pas journalisée à nouveau.
+        let last_err = warns[0].strip_prefix("AllDebrid: ").unwrap().to_string();
+        assert!(!app.state.ad_account.should_log_error(&last_err));
 
         mock.with_inner(|s| {
             s.status_error = None;
             s.insert_magnet(702, &"c".repeat(40), "waiting", 4, vec![]);
         });
         poll_ad(&app.state).await;
-        assert!(app.state.last_ad_error.lock().unwrap().is_none());
-        assert!(app.state.snapshot(&"c".repeat(40)).await.unwrap().ad_ready);
+        // Retour à la normale : la même erreur serait de nouveau journalisée.
+        assert!(app.state.ad_account.should_log_error(&last_err));
+        assert!(
+            app.state
+                .torrents
+                .get(&"c".repeat(40))
+                .await
+                .unwrap()
+                .ad_ready
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1082,11 +1088,11 @@ mod tests {
         poll_ad(&app.state).await;
         poll_ad(&app.state).await;
         assert_eq!(
-            app.state.snapshot(&"d".repeat(40)).await.unwrap().state,
+            app.state.torrents.get(&"d".repeat(40)).await.unwrap().state,
             TorrentState::Fetching
         );
         poll_ad(&app.state).await;
-        let cur = app.state.snapshot(&"d".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"d".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Error);
         assert_eq!(cur.availability, Availability::Unavailable);
         assert!(cur.error.as_deref().unwrap().contains("introuvable"));
@@ -1110,7 +1116,7 @@ mod tests {
         insert(&app, t).await;
 
         auto_retry(&app.state).await;
-        let cur = app.state.snapshot(&"1".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
         assert_eq!(cur.state, TorrentState::Fetching);
         assert_eq!(cur.availability, Availability::DebridDownloading);
         assert_eq!(cur.retry_count, 1);
@@ -1118,17 +1124,19 @@ mod tests {
 
         // Option désactivée : rien ne se passe.
         app.state.config.write().await.auto_retry_unavailable = false;
-        {
-            let mut map = app.state.torrents.write().await;
-            let t = map.get_mut(&"1".repeat(40)).unwrap();
-            t.state = TorrentState::Error;
-            t.availability = Availability::Unavailable;
-            t.next_retry_at = Some(now() - 1);
-        }
+        app.state
+            .torrents
+            .edit(&"1".repeat(40), |t| {
+                t.state = TorrentState::Error;
+                t.availability = Availability::Unavailable;
+                t.next_retry_at = Some(now() - 1);
+            })
+            .await;
         auto_retry(&app.state).await;
         assert_eq!(
             app.state
-                .snapshot(&"1".repeat(40))
+                .torrents
+                .get(&"1".repeat(40))
                 .await
                 .unwrap()
                 .retry_count,
@@ -1141,7 +1149,7 @@ mod tests {
             s.restart_error = Some(("MAGNET_BOOM".into(), "boom".into()));
         });
         auto_retry(&app.state).await;
-        let cur = app.state.snapshot(&"1".repeat(40)).await.unwrap();
+        let cur = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
         assert_eq!(cur.retry_count, 1);
         assert!(cur.next_retry_at.unwrap() > now() + 30);
     }

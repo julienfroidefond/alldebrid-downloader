@@ -2,7 +2,7 @@ use crate::alldebrid::AdUserInfo;
 use crate::auth::{cookie_value, is_authenticated};
 use crate::config::{CategoryConfig, absolutize, normalize_extensions};
 use crate::manager::refresh_alldebrid_user;
-use crate::model::{Availability, Torrent, TorrentState, now};
+use crate::model::{Availability, Phase, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::{AppState, LogEntry};
 use axum::Json;
@@ -40,63 +40,14 @@ pub struct TorrentView {
     files_done: usize,
     files_total: usize,
     stage: String,
+    phase: Phase,
+    effective_size: u64,
+    cloud_progress: f64,
+    extracting: bool,
 }
 
 impl TorrentView {
     fn from_torrent(t: &Torrent) -> Self {
-        let stage = match t.state {
-            TorrentState::Completed => "Terminé".to_string(),
-            TorrentState::Paused => "En pause".to_string(),
-            TorrentState::Error => {
-                if t.availability == Availability::Unavailable {
-                    "Indisponible".to_string()
-                } else {
-                    "Erreur".to_string()
-                }
-            }
-            TorrentState::Queued => {
-                if t.ad_ready && t.files_fetched {
-                    "En attente d'un créneau de téléchargement".to_string()
-                } else {
-                    "En attente".to_string()
-                }
-            }
-            TorrentState::Fetching => {
-                if t.ad_ready && !t.files_fetched {
-                    "Récupération des fichiers AllDebrid…".to_string()
-                } else if t.ad_status.starts_with("Envoi") {
-                    "Envoi à AllDebrid…".to_string()
-                } else if t.alldebrid_id.is_none() {
-                    "En attente d'AllDebrid…".to_string()
-                } else {
-                    let mut s = format!(
-                        "AllDebrid : {}",
-                        if t.ad_status.trim().is_empty() {
-                            "en file"
-                        } else {
-                            t.ad_status.trim()
-                        }
-                    );
-                    if let Some(seed) = t.seeders {
-                        s.push_str(&format!(" · {seed} pair(s)"));
-                    }
-                    if t.total_size > 0 && t.ad_downloaded > 0 {
-                        let pct = (t.ad_downloaded as f64 / t.total_size as f64 * 100.0)
-                            .clamp(0.0, 100.0);
-                        s.push_str(&format!(" · {pct:.0}%"));
-                    }
-                    s
-                }
-            }
-            TorrentState::Downloading => {
-                let selected = t.files.iter().filter(|f| f.selected).count();
-                if selected > 1 {
-                    "Téléchargement des fichiers…".to_string()
-                } else {
-                    "Téléchargement en cours".to_string()
-                }
-            }
-        };
         let files_total = t.files.iter().filter(|f| f.selected).count();
         let files_done = t
             .files
@@ -110,7 +61,11 @@ impl TorrentView {
             age_seconds: (now() - t.added_on).max(0),
             files_done,
             files_total,
-            stage,
+            stage: t.stage_label(),
+            phase: t.phase(),
+            effective_size: t.effective_size(),
+            cloud_progress: t.cloud_progress(),
+            extracting: t.is_extracting(),
             torrent: t.clone(),
         }
     }
@@ -158,62 +113,66 @@ fn disk_space(path: &str) -> (u64, u64) {
 
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
     let cfg = state.config.read().await.clone();
-    let (mut views, counts, dl_speed, downloaded) = {
-        let map = state.torrents.read().await;
-        let views: Vec<TorrentView> = map.values().map(TorrentView::from_torrent).collect();
-        let total = map.len();
-        let downloading = map
-            .values()
-            .filter(|t| t.state == TorrentState::Downloading)
-            .count();
-        let fetching = map
-            .values()
-            .filter(|t| t.state == TorrentState::Fetching)
-            .count();
-        let queued = map
-            .values()
-            .filter(|t| t.state == TorrentState::Queued)
-            .count();
-        let paused = map
-            .values()
-            .filter(|t| t.state == TorrentState::Paused)
-            .count();
-        let completed = map
-            .values()
-            .filter(|t| t.state == TorrentState::Completed)
-            .count();
-        let unavailable = map
-            .values()
-            .filter(|t| t.availability == Availability::Unavailable)
-            .count();
-        let errored = map
-            .values()
-            .filter(|t| {
-                t.state == TorrentState::Error && t.availability != Availability::Unavailable
-            })
-            .count();
-        let dl_speed: u64 = map
-            .values()
-            .filter(|t| t.state == TorrentState::Downloading)
-            .map(|t| t.dlspeed)
-            .sum();
-        let downloaded: u64 = map.values().map(|t| t.downloaded).sum();
-        (
-            views,
+    let (mut views, counts, dl_speed, downloaded) = state
+        .torrents
+        .read(|ts| {
+            let map: Vec<&Torrent> = ts.collect();
+            let views: Vec<TorrentView> =
+                map.iter().copied().map(TorrentView::from_torrent).collect();
+            let total = map.len();
+            let downloading = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Downloading)
+                .count();
+            let fetching = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Fetching)
+                .count();
+            let queued = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Queued)
+                .count();
+            let paused = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Paused)
+                .count();
+            let completed = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Completed)
+                .count();
+            let unavailable = map
+                .iter()
+                .filter(|t| t.availability == Availability::Unavailable)
+                .count();
+            let errored = map
+                .iter()
+                .filter(|t| {
+                    t.state == TorrentState::Error && t.availability != Availability::Unavailable
+                })
+                .count();
+            let dl_speed: u64 = map
+                .iter()
+                .filter(|t| t.state == TorrentState::Downloading)
+                .map(|t| t.dlspeed)
+                .sum();
+            let downloaded: u64 = map.iter().map(|t| t.downloaded).sum();
             (
-                total,
-                downloading,
-                fetching,
-                queued,
-                paused,
-                completed,
-                unavailable,
-                errored,
-            ),
-            dl_speed,
-            downloaded,
-        )
-    };
+                views,
+                (
+                    total,
+                    downloading,
+                    fetching,
+                    queued,
+                    paused,
+                    completed,
+                    unavailable,
+                    errored,
+                ),
+                dl_speed,
+                downloaded,
+            )
+        })
+        .await;
     views.sort_by(|a, b| {
         b.torrent
             .added_on
@@ -221,8 +180,7 @@ pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
             .then_with(|| a.torrent.name.cmp(&b.torrent.name))
     });
     let (free_space, total_space) = disk_space(&cfg.default_save_path);
-    let ad_user = state.alldebrid_user.read().await.clone();
-    let ad_user_error = state.alldebrid_user_error.read().await.clone();
+    let (ad_user, ad_user_error) = state.ad_account.user_status();
     let (total, downloading, fetching, queued, paused, completed, unavailable, errored) = counts;
     Json(Dashboard {
         overview: Overview {
@@ -268,8 +226,8 @@ pub async fn statistics(
     let since = now() - range;
     // ~720 points maximum, jamais moins que la période d'échantillonnage (10 s).
     let bucket = (range / 720).max(10);
-    let samples = state.stats_samples(since, bucket).await;
-    let (history, totals) = state.history(since).await;
+    let samples = state.stats.samples(since, bucket).await;
+    let (history, totals) = state.stats.history(since).await;
     Json(json!({
         "range": range,
         "bucket": bucket,
@@ -333,8 +291,7 @@ async fn build_settings(state: &Arc<AppState>) -> SettingsView {
             save_path: c.save_path.clone(),
         })
         .collect();
-    let user = state.alldebrid_user.read().await.clone();
-    let user_error = state.alldebrid_user_error.read().await.clone();
+    let (user, user_error) = state.ad_account.user_status();
     let web_password_set = cfg.has_web_password();
     SettingsView {
         listen_addr: cfg.listen_addr,
@@ -498,7 +455,10 @@ pub async fn settings_update(
     }
     if credentials_changed {
         let current = cookie_value(&headers, "SID");
-        state.revoke_other_sessions(current.as_deref()).await;
+        state
+            .sessions
+            .revoke_other_sessions(current.as_deref())
+            .await;
         state.log(
             "INFO",
             "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
@@ -506,8 +466,7 @@ pub async fn settings_update(
     }
     if token_changed {
         if token_cleared {
-            *state.alldebrid_user.write().await = None;
-            *state.alldebrid_user_error.write().await = None;
+            state.ad_account.clear_user();
             state.log("INFO", "Jeton API AllDebrid supprimé");
         } else {
             state.log("INFO", "Jeton API AllDebrid mis à jour");
@@ -546,8 +505,7 @@ pub async fn alldebrid_test(
     match ad.user().await {
         Ok(user) => {
             if using_current {
-                *state.alldebrid_user.write().await = Some(user.clone());
-                *state.alldebrid_user_error.write().await = None;
+                state.ad_account.set_user(Ok(user.clone()));
             }
             state.log(
                 "INFO",
@@ -561,7 +519,7 @@ pub async fn alldebrid_test(
         Err(e) => {
             let msg = e.to_string();
             if using_current {
-                *state.alldebrid_user_error.write().await = Some(msg.clone());
+                state.ad_account.set_user(Err(msg.clone()));
             }
             state.log("WARN", format!("Test AllDebrid échoué : {msg}"));
             Json(json!({"ok": false, "error": msg}))
@@ -581,7 +539,7 @@ pub async fn pin_start(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "expires_in": pin.expires_in,
                 "base_url": pin.base_url
             });
-            *state.pin_pending.write().await = Some(pin);
+            state.ad_account.start_pin(pin);
             Json(resp)
         }
         Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
@@ -589,7 +547,7 @@ pub async fn pin_start(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
-    let Some(pending) = state.pin_pending.read().await.clone() else {
+    let Some(pending) = state.ad_account.pending_pin() else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": "Aucun code PIN en attente"})),
@@ -606,11 +564,10 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
                         cfg.alldebrid_token = key.trim().to_string();
                     }
                     state.save_config().await;
-                    *state.pin_pending.write().await = None;
+                    state.ad_account.clear_pin();
                     state.log("INFO", "Compte AllDebrid lié via le code PIN");
                     refresh_alldebrid_user(&state).await;
-                    let user = state.alldebrid_user.read().await.clone();
-                    let err = state.alldebrid_user_error.read().await.clone();
+                    let (user, err) = state.ad_account.user_status();
                     return Json(json!({
                         "ok": true,
                         "activated": true,
@@ -635,7 +592,7 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
         }
         Err(e) => {
             if e.code.starts_with("PIN_") {
-                *state.pin_pending.write().await = None;
+                state.ad_account.clear_pin();
             }
             (
                 StatusCode::BAD_REQUEST,
@@ -844,7 +801,7 @@ mod tests {
     }
 
     async fn insert(app: &TestApp, t: Torrent) {
-        app.state.torrents.write().await.insert(t.hash.clone(), t);
+        app.state.torrents.insert(t).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -881,11 +838,12 @@ mod tests {
         done.added_on = now() - 600;
         done.ready_on = Some(now() - 300);
         done.completion_on = Some(now() - 60);
-        app.state.record_completion(&done).await;
+        app.state.stats.record_completion(&done).await;
         // Idempotent : la même complétion n'est comptée qu'une fois.
-        app.state.record_completion(&done).await;
+        app.state.stats.record_completion(&done).await;
         // Un torrent non terminé n'entre pas dans l'historique.
         app.state
+            .stats
             .record_completion(&torrent(&"b".repeat(40), "pending"))
             .await;
         app.state.record_stats_sample().await;
@@ -1033,14 +991,14 @@ mod tests {
         ] {
             insert(&app, t).await;
         }
-        *app.state.alldebrid_user.write().await = Some(AdUserInfo {
+        app.state.ad_account.set_user(Ok(AdUserInfo {
             username: "mockuser".into(),
             email: "mock@example.com".into(),
             is_premium: true,
             is_trial: false,
             premium_until: 1_999_999_999,
             fidelity_points: 42,
-        });
+        }));
 
         let resp = send(&router, get_req("/api/ui/dashboard", Some(&cookie))).await;
         let v = body_json(resp).await;
@@ -1071,6 +1029,9 @@ mod tests {
         let f = find("fetching");
         assert_eq!(f["stage"], "AllDebrid : Downloading · 7 pair(s) · 50%");
         assert_eq!(f["qbit_state"], "downloading");
+        assert_eq!(f["phase"], "cloud");
+        assert!((f["cloud_progress"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(f["extracting"], false);
         assert!(f["eta_seconds"].is_null());
         assert!(f["age_seconds"].as_i64().unwrap() >= 0);
 
@@ -1081,6 +1042,13 @@ mod tests {
         assert_eq!(d["files_done"], 1);
         assert_eq!(d["files_total"], 2);
         assert_eq!(d["stage"], "Téléchargement des fichiers…");
+        assert_eq!(d["phase"], "local");
+        assert_eq!(d["cloud_progress"], 1.0);
+        assert_eq!(find("queued")["phase"], "waiting");
+        assert_eq!(find("paused")["phase"], "paused");
+        assert_eq!(find("completed")["phase"], "done");
+        assert_eq!(find("unavailable")["phase"], "problem");
+        assert_eq!(find("errored")["phase"], "problem");
 
         assert_eq!(
             find("queued")["stage"],
@@ -1309,13 +1277,7 @@ mod tests {
         assert_eq!(v["user"]["username"], "mockuser");
         assert_eq!(v["user"]["is_premium"], true);
         assert_eq!(
-            app.state
-                .alldebrid_user
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .username,
+            app.state.ad_account.user_status().0.unwrap().username,
             "mockuser"
         );
 
@@ -1333,13 +1295,7 @@ mod tests {
         assert_eq!(v["ok"], false);
         assert!(v["error"].as_str().unwrap().contains("AUTH_BAD_APIKEY"));
         assert_eq!(
-            app.state
-                .alldebrid_user
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .username,
+            app.state.ad_account.user_status().0.unwrap().username,
             "mockuser"
         );
 
@@ -1355,7 +1311,7 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["ok"], false);
         assert!(v["error"].as_str().unwrap().contains("email verification"));
-        assert!(app.state.alldebrid_user_error.read().await.is_some());
+        assert!(app.state.ad_account.user_status().1.is_some());
 
         // Aucun jeton configuré
         app.state.config.write().await.alldebrid_token.clear();
@@ -1388,7 +1344,7 @@ mod tests {
         assert!(v["user_url"].as_str().unwrap().contains("ABCD"));
         assert_eq!(v["expires_in"], 600);
         assert_eq!(
-            app.state.pin_pending.read().await.as_ref().unwrap().check,
+            app.state.ad_account.pending_pin().unwrap().check,
             "check-123"
         );
 
@@ -1403,7 +1359,7 @@ mod tests {
         assert_eq!(v["activated"], false);
         assert_eq!(v["expires_in"], 500);
         assert!(app.state.config.read().await.alldebrid_token.is_empty());
-        assert!(app.state.pin_pending.read().await.is_some());
+        assert!(app.state.ad_account.pending_pin().is_some());
 
         mock.with_inner(|s| s.pin_activated = true);
         let resp = send(
@@ -1417,7 +1373,7 @@ mod tests {
         assert_eq!(v["activated"], true);
         assert_eq!(v["user"]["username"], "mockuser");
         assert_eq!(app.state.config.read().await.alldebrid_token, "pin-api-key");
-        assert!(app.state.pin_pending.read().await.is_none());
+        assert!(app.state.ad_account.pending_pin().is_none());
         let persisted = crate::config::Config::load(&app.state.config_path);
         assert_eq!(persisted.alldebrid_token, "pin-api-key");
 
@@ -1449,7 +1405,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let v = body_json(resp).await;
         assert!(v["error"].as_str().unwrap().contains("PIN_EXPIRED"));
-        assert!(app.state.pin_pending.read().await.is_none());
+        assert!(app.state.ad_account.pending_pin().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1484,7 +1440,7 @@ mod tests {
         assert_eq!(v["added"], 1);
         assert_eq!(v["hashes"][0], h1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 0);
-        let t = app.state.snapshot(&h1).await.unwrap();
+        let t = app.state.torrents.get(&h1).await.unwrap();
         assert_eq!(t.save_path, tv_dir);
         assert_eq!(t.category, "tv");
         assert_eq!(t.tags, "a, b");
@@ -1506,7 +1462,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["added"], 1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 1);
-        let t = app.state.snapshot(&h2).await.unwrap();
+        let t = app.state.torrents.get(&h2).await.unwrap();
         assert!(t.paused);
         assert_eq!(t.state, TorrentState::Paused);
 
@@ -1580,7 +1536,7 @@ mod tests {
         let v = body_json(resp).await;
         assert_eq!(v["ok"], true);
         assert_eq!(
-            app.state.snapshot(&hash).await.unwrap().state,
+            app.state.torrents.get(&hash).await.unwrap().state,
             TorrentState::Queued
         );
 

@@ -1,6 +1,7 @@
 use crate::alldebrid::{AllDebrid, is_retryable_unlock_error};
-use crate::model::{Availability, FileStatus, TorrentFile, TorrentState, now};
+use crate::model::{FileStatus, Torrent, TorrentFile};
 use crate::state::AppState;
+use crate::torrent_store::TorrentHandle;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,14 +27,14 @@ const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub fn spawn_download(
     state: Arc<AppState>,
-    hash: String,
-    uid: String,
+    handle: TorrentHandle,
     token: String,
     control_id: Uuid,
     cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        run_download(state.clone(), hash.clone(), uid, token, cancel).await;
+        let hash = handle.hash().to_string();
+        run_download(state.clone(), handle, token, cancel).await;
         {
             let mut controls = state.controls.lock().unwrap();
             if let Some(c) = controls.get(&hash)
@@ -48,15 +49,14 @@ pub fn spawn_download(
 
 async fn run_download(
     state: Arc<AppState>,
-    hash: String,
-    uid: String,
+    h: TorrentHandle,
     token: String,
     cancel: CancellationToken,
 ) {
-    let Some(t) = state.snapshot(&hash).await else {
+    let Some(t) = state.torrents.get(h.hash()).await else {
         return;
     };
-    if t.uid != uid {
+    if t.uid != h.uid() {
         return;
     }
     let cfg = state.config.read().await.clone();
@@ -69,8 +69,7 @@ async fn run_download(
     if let Err(e) = tokio::fs::create_dir_all(&base_dir).await {
         fail_torrent(
             &state,
-            &hash,
-            &uid,
+            &h,
             format!("Création du dossier de destination impossible : {e}"),
         )
         .await;
@@ -85,7 +84,7 @@ async fn run_download(
         .map(|(i, _)| i)
         .collect();
     if selected_indices.is_empty() {
-        fail_torrent(&state, &hash, &uid, "Aucun fichier sélectionné".to_string()).await;
+        fail_torrent(&state, &h, "Aucun fichier sélectionné".to_string()).await;
         return;
     }
 
@@ -97,11 +96,11 @@ async fn run_download(
     loop {
         while first_error.is_none() && !cancel.is_cancelled() && set.len() < parallelism {
             let Some(idx) = queue.next() else { break };
-            let Some(tsnap) = state.snapshot(&hash).await else {
+            let Some(tsnap) = state.torrents.get(h.hash()).await else {
                 cancel.cancel();
                 break;
             };
-            if tsnap.uid != uid {
+            if tsnap.uid != h.uid() {
                 cancel.cancel();
                 break;
             }
@@ -109,16 +108,14 @@ async fn run_download(
                 continue;
             };
             let state_c = state.clone();
-            let hash_c = hash.clone();
-            let uid_c = uid.clone();
+            let h_c = h.clone();
             let ad_c = ad.clone();
             let cancel_c = cancel.clone();
             let base_c = base_dir.clone();
             set.spawn(async move {
-                let res = download_file_with_retry(
-                    &state_c, &hash_c, &uid_c, &ad_c, &file, idx, &base_c, &cancel_c,
-                )
-                .await;
+                let res =
+                    download_file_with_retry(&state_c, &h_c, &ad_c, &file, idx, &base_c, &cancel_c)
+                        .await;
                 (idx, res)
             });
         }
@@ -143,249 +140,140 @@ async fn run_download(
         }
     }
 
-    let name = t.name.clone();
-
     if cancel.is_cancelled() && first_error.is_none() {
         // Pause ou suppression : on conserve les fichiers .part pour reprendre plus tard.
-        let mut map = state.torrents.write().await;
-        if let Some(t) = map.get_mut(&hash)
-            && t.uid == uid
-        {
-            t.dlspeed = 0;
-            t.recompute_downloaded();
-            for f in t.files.iter_mut() {
-                if f.status == FileStatus::Downloading {
-                    f.status = FileStatus::Pending;
-                }
-            }
-        }
-        drop(map);
-        state.save().await;
+        state.torrents.update(&h, Torrent::interrupt).await;
         return;
     }
 
     if let Some(err) = first_error {
-        {
-            let mut map = state.torrents.write().await;
-            if let Some(t) = map.get_mut(&hash)
-                && t.uid == uid
-            {
-                t.state = TorrentState::Error;
-                t.error = Some(err.clone());
-                t.dlspeed = 0;
-                t.recompute_downloaded();
-                for f in t.files.iter_mut() {
-                    if f.status == FileStatus::Downloading {
-                        f.status = FileStatus::Pending;
-                    }
-                }
-            }
-        }
+        state.torrents.update(&h, |t| t.fail(err.clone())).await;
         state.log(
             "ERROR",
-            format!("Téléchargement en erreur pour « {name} » : {err}"),
+            format!("Téléchargement en erreur pour « {} » : {err}", t.name),
         );
-        state.save().await;
         return;
     }
 
-    if t.extract {
-        let archives: Vec<PathBuf> = t
-            .files
-            .iter()
-            .filter(|file| file.selected)
-            .filter_map(|file| crate::config::safe_join(&base_dir, &file.rel_path))
-            .filter(|path| crate::extract::is_archive(path))
-            .collect();
-        if !archives.is_empty() {
-            {
-                let mut map = state.torrents.write().await;
-                if let Some(current) = map.get_mut(&hash)
-                    && current.uid == uid
-                {
-                    current.ad_status = "Extraction des archives…".to_string();
-                    current.state = TorrentState::Downloading;
-                }
-            }
-            state.save().await;
-            match crate::extract::extract_archives(&base_dir, &archives, &t.extract_extensions)
-                .await
-            {
-                Ok(extracted) => {
-                    let mut map = state.torrents.write().await;
-                    if let Some(current) = map.get_mut(&hash)
-                        && current.uid == uid
-                    {
-                        current.files = extracted
-                            .iter()
-                            .filter_map(|file| {
-                                file.path
-                                    .strip_prefix(&base_dir)
-                                    .ok()
-                                    .map(|rel| TorrentFile {
-                                        name: rel.to_string_lossy().to_string(),
-                                        rel_path: rel.to_string_lossy().to_string(),
-                                        size: file.size,
-                                        selected: true,
-                                        downloaded: file.size,
-                                        status: FileStatus::Done,
-                                        ..Default::default()
-                                    })
-                            })
-                            .collect();
-                        current.size = extracted.iter().map(|file| file.size).sum();
-                        current.total_size = current.size;
-                        current.content_path = base_dir.to_string_lossy().to_string();
-                    }
-                }
-                Err(error) => {
-                    fail_torrent(&state, &hash, &uid, error).await;
-                    return;
-                }
-            }
-        }
-    }
-
-    let Some(t) = state.snapshot(&hash).await else {
-        return;
-    };
-    if t.uid != uid {
+    // Tous les fichiers sélectionnés sont téléchargés : étapes post-téléchargement.
+    if let Err(error) = extract_downloaded_archives(&state, &h, &t, &base_dir).await {
+        fail_torrent(&state, &h, error).await;
         return;
     }
-    let name = t.name.clone();
-    let mut all_done = false;
-    let mut finished: Option<crate::model::Torrent> = None;
-    {
-        let mut map = state.torrents.write().await;
-        if let Some(t) = map.get_mut(&hash)
-            && t.uid == uid
-        {
-            t.recompute_downloaded();
-            all_done = t
-                .files
-                .iter()
-                .filter(|f| f.selected)
-                .all(|f| f.status == FileStatus::Done);
-            if all_done {
-                let selected_size: u64 =
-                    t.files.iter().filter(|f| f.selected).map(|f| f.size).sum();
-                if selected_size > 0 {
-                    t.size = selected_size;
-                    t.downloaded = selected_size;
-                }
-                t.state = TorrentState::Completed;
-                t.availability = Availability::Available;
-                t.completion_on = Some(now());
-                t.error = None;
-                t.dlspeed = 0;
-                t.last_activity = now();
-                finished = Some(t.clone());
-            } else if !t.paused {
-                t.state = TorrentState::Queued;
-            }
-        }
-    }
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    if let Some(t) = &finished {
-        state.record_completion(t).await;
-    }
-    if all_done {
-        state.log("INFO", format!("Téléchargement terminé : {name}"));
-    }
-    state.notify_worker();
-    state.save().await;
+    finish_download(&state, &h).await;
 }
 
-async fn fail_torrent(state: &Arc<AppState>, hash: &str, uid: &str, msg: String) {
-    let name;
-    {
-        let mut map = state.torrents.write().await;
-        if let Some(t) = map.get_mut(hash) {
-            if t.uid != uid {
-                return;
-            }
-            t.state = TorrentState::Error;
-            t.error = Some(msg.clone());
-            t.dlspeed = 0;
-            name = t.name.clone();
-        } else {
-            return;
-        }
+/// Étape post-téléchargement : extrait les archives téléchargées si le job le
+/// demande, et remplace la liste des fichiers par le contenu extrait.
+async fn extract_downloaded_archives(
+    state: &Arc<AppState>,
+    h: &TorrentHandle,
+    t: &Torrent,
+    base_dir: &Path,
+) -> Result<(), String> {
+    if !t.extract {
+        return Ok(());
     }
+    let archives: Vec<PathBuf> = t
+        .files
+        .iter()
+        .filter(|file| file.selected)
+        .filter_map(|file| crate::config::safe_join(base_dir, &file.rel_path))
+        .filter(|path| crate::extract::is_archive(path))
+        .collect();
+    if archives.is_empty() {
+        return Ok(());
+    }
+    state.torrents.update(h, Torrent::start_extraction).await;
+    let extracted =
+        crate::extract::extract_archives(base_dir, &archives, &t.extract_extensions).await?;
+    let files: Vec<TorrentFile> = extracted
+        .iter()
+        .filter_map(|file| {
+            file.path
+                .strip_prefix(base_dir)
+                .ok()
+                .map(|rel| TorrentFile {
+                    name: rel.to_string_lossy().to_string(),
+                    rel_path: rel.to_string_lossy().to_string(),
+                    size: file.size,
+                    selected: true,
+                    downloaded: file.size,
+                    status: FileStatus::Done,
+                    ..Default::default()
+                })
+        })
+        .collect();
+    let content_path = base_dir.to_string_lossy().to_string();
+    state
+        .torrents
+        .update_deferred(h, |cur| cur.replace_with_extracted(files, content_path))
+        .await;
+    Ok(())
+}
+
+/// Clôture du job : terminé si tous les fichiers sélectionnés sont prêts,
+/// sinon remis en file.
+async fn finish_download(state: &Arc<AppState>, h: &TorrentHandle) {
+    let Some(finished) = state
+        .torrents
+        .update(h, |t| {
+            if t.all_selected_done() {
+                t.complete();
+                Some(t.clone())
+            } else {
+                t.queue();
+                None
+            }
+        })
+        .await
+    else {
+        return;
+    };
+    state.rid.fetch_add(1, Ordering::Relaxed);
+    if let Some(t) = &finished {
+        state.stats.record_completion(t).await;
+        state.log("INFO", format!("Téléchargement terminé : {}", t.name));
+    }
+    state.notify_worker();
+}
+
+async fn fail_torrent(state: &Arc<AppState>, h: &TorrentHandle, msg: String) {
+    let Some(name) = state
+        .torrents
+        .update(h, |t| {
+            t.fail(msg.clone());
+            t.name.clone()
+        })
+        .await
+    else {
+        return;
+    };
     state.log(
         "ERROR",
         format!("Téléchargement impossible pour « {name} » : {msg}"),
     );
-    state.save().await;
 }
 
-async fn report_file_progress(
-    state: &Arc<AppState>,
-    hash: &str,
-    uid: &str,
-    idx: usize,
-    written: u64,
-) {
-    let mut map = state.torrents.write().await;
-    if let Some(t) = map.get_mut(hash) {
-        if t.uid != uid {
-            return;
-        }
-        if let Some(f) = t.files.get_mut(idx) {
-            f.downloaded = written;
-            let _ = f;
-        }
-        t.recompute_downloaded();
-        t.last_activity = now();
-    }
+/// Progression d'un fichier : mise à jour fréquente, persistée au prochain flush.
+async fn report_file_progress(state: &Arc<AppState>, h: &TorrentHandle, idx: usize, written: u64) {
+    state
+        .torrents
+        .update_deferred(h, |t| t.record_file_progress(idx, written))
+        .await;
 }
 
 async fn set_file_state(
     state: &Arc<AppState>,
-    hash: &str,
-    uid: &str,
+    h: &TorrentHandle,
     idx: usize,
     status: FileStatus,
     downloaded: u64,
 ) {
-    let mut map = state.torrents.write().await;
-    if let Some(t) = map.get_mut(hash) {
-        if t.uid != uid {
-            return;
-        }
-        if let Some(f) = t.files.get_mut(idx) {
-            f.status = status;
-            if downloaded > 0 || status == FileStatus::Done {
-                f.downloaded = downloaded;
-            }
-            f.error = None;
-        }
-        t.recompute_downloaded();
-        t.last_activity = now();
-    }
-}
-
-async fn set_file_size(state: &Arc<AppState>, hash: &str, uid: &str, idx: usize, size: u64) {
-    let mut map = state.torrents.write().await;
-    let Some(t) = map.get_mut(hash) else {
-        return;
-    };
-    if t.uid != uid {
-        return;
-    }
-    let Some(file) = t.files.get_mut(idx) else {
-        return;
-    };
-    if file.size == 0 {
-        file.size = size;
-        t.total_size = t.files.iter().map(|item| item.size).sum();
-        t.size = t
-            .files
-            .iter()
-            .filter(|item| item.selected)
-            .map(|item| item.size)
-            .sum();
-    }
+    state
+        .torrents
+        .update_deferred(h, |t| t.set_file_status(idx, status, downloaded))
+        .await;
 }
 
 async fn unlock_with_retry(
@@ -425,7 +313,8 @@ async fn send_direct_request(
     let mut current = url::Url::parse(raw_url).map_err(|e| format!("URL invalide : {e}"))?;
     let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
     for attempt in 0..=MAX_DIRECT_REDIRECTS {
-        let (host, addrs) = crate::ops::resolve_public_target(&current, allow_private).await?;
+        let (host, addrs) =
+            crate::net_guard::resolve_public_target(&current, allow_private).await?;
         let mut builder = reqwest::Client::builder()
             .user_agent(format!(
                 "alldebrid-downloader/{}",
@@ -477,8 +366,7 @@ async fn send_direct_request(
 #[allow(clippy::too_many_arguments)]
 async fn download_file_with_retry(
     state: &Arc<AppState>,
-    hash: &str,
-    uid: &str,
+    h: &TorrentHandle,
     ad: &AllDebrid,
     file: &TorrentFile,
     idx: usize,
@@ -487,7 +375,7 @@ async fn download_file_with_retry(
 ) -> Result<(), String> {
     let mut attempt = 0;
     loop {
-        match download_file(state, hash, uid, ad, file, idx, base_dir, cancel).await {
+        match download_file(state, h, ad, file, idx, base_dir, cancel).await {
             Ok(()) => return Ok(()),
             Err(error) if error != CANCELLED_ERR && is_retryable_download_error(&error) => {
                 attempt += 1;
@@ -515,8 +403,7 @@ fn is_retryable_download_error(error: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn download_file(
     state: &Arc<AppState>,
-    hash: &str,
-    uid: &str,
+    h: &TorrentHandle,
     ad: &AllDebrid,
     file: &TorrentFile,
     idx: usize,
@@ -539,7 +426,7 @@ async fn download_file(
         && let Ok(meta) = tokio::fs::metadata(&dest).await
         && meta.len() == file.size
     {
-        set_file_state(state, hash, uid, idx, FileStatus::Done, file.size).await;
+        set_file_state(state, h, idx, FileStatus::Done, file.size).await;
         return Ok(());
     }
 
@@ -553,11 +440,11 @@ async fn download_file(
     }
     if file.size > 0 && offset == file.size {
         let _ = tokio::fs::rename(&part, &dest).await;
-        set_file_state(state, hash, uid, idx, FileStatus::Done, file.size).await;
+        set_file_state(state, h, idx, FileStatus::Done, file.size).await;
         return Ok(());
     }
 
-    set_file_state(state, hash, uid, idx, FileStatus::Downloading, offset).await;
+    set_file_state(state, h, idx, FileStatus::Downloading, offset).await;
 
     let direct_url = if file.link_via == "direct" {
         file.link.clone()
@@ -600,7 +487,7 @@ async fn download_file(
         && offset >= file.size
     {
         let _ = tokio::fs::rename(&part, &dest).await;
-        set_file_state(state, hash, uid, idx, FileStatus::Done, file.size).await;
+        set_file_state(state, h, idx, FileStatus::Done, file.size).await;
         return Ok(());
     } else {
         return Err(format!(
@@ -619,7 +506,10 @@ async fn download_file(
         0
     };
     if file.size == 0 && expected > 0 {
-        set_file_size(state, hash, uid, idx, expected).await;
+        state
+            .torrents
+            .update_deferred(h, |t| t.discover_file_size(idx, expected))
+            .await;
     }
 
     let mut out = if append {
@@ -645,7 +535,7 @@ async fn download_file(
         let next = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = out.flush().await;
-                report_file_progress(state, hash, uid, idx, written).await;
+                report_file_progress(state, h, idx, written).await;
                 return Err(CANCELLED_ERR.to_string());
             }
             c = stream.next() => c,
@@ -658,13 +548,13 @@ async fn download_file(
                 written += chunk.len() as u64;
                 if last_report.elapsed() >= Duration::from_millis(250) {
                     let _ = out.flush().await;
-                    report_file_progress(state, hash, uid, idx, written).await;
+                    report_file_progress(state, h, idx, written).await;
                     last_report = Instant::now();
                 }
             }
             Some(Err(e)) => {
                 let _ = out.flush().await;
-                report_file_progress(state, hash, uid, idx, written).await;
+                report_file_progress(state, h, idx, written).await;
                 return Err(format!(
                     "Erreur réseau pendant le téléchargement de {} à l'octet {} : {e}",
                     file.name, written
@@ -683,7 +573,7 @@ async fn download_file(
         .map(|m| m.len())
         .unwrap_or(written);
     if expected > 0 && final_size < expected {
-        report_file_progress(state, hash, uid, idx, final_size).await;
+        report_file_progress(state, h, idx, final_size).await;
         return Err(format!(
             "Téléchargement incomplet pour {} ({}/{} octets)",
             file.name, final_size, expected
@@ -692,7 +582,7 @@ async fn download_file(
     tokio::fs::rename(&part, &dest)
         .await
         .map_err(|e| format!("Renommage impossible pour {} : {e}", file.name))?;
-    set_file_state(state, hash, uid, idx, FileStatus::Done, final_size).await;
+    set_file_state(state, h, idx, FileStatus::Done, final_size).await;
     Ok(())
 }
 
@@ -700,7 +590,7 @@ async fn download_file(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::model::Torrent;
+    use crate::model::{Availability, TorrentState};
     use crate::state::DownloadControl;
     use crate::test_support::{MockAd, TestApp};
     use std::path::Path as StdPath;
@@ -754,7 +644,7 @@ mod tests {
 
     async fn insert(app: &TestApp, t: Torrent) -> String {
         let hash = t.hash.clone();
-        app.state.torrents.write().await.insert(hash.clone(), t);
+        app.state.torrents.insert(t).await;
         hash
     }
 
@@ -787,14 +677,13 @@ mod tests {
         let hash = insert(&app, t).await;
         run_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
 
-        let t = app.state.snapshot(&hash).await.unwrap();
+        let t = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(t.state, TorrentState::Completed);
         assert_eq!(t.availability, Availability::Available);
         assert_eq!(t.downloaded, 200000);
@@ -842,14 +731,13 @@ mod tests {
         let hash = insert(&app, t).await;
         run_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
 
-        let t = app.state.snapshot(&hash).await.unwrap();
+        let t = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(t.state, TorrentState::Completed);
         assert_eq!(t.downloaded, 300000);
         assert_eq!(t.files[0].status, FileStatus::Done);
@@ -887,13 +775,12 @@ mod tests {
         let h1 = insert(&app, t1).await;
         run_download(
             app.state.clone(),
-            h1.clone(),
-            u1,
+            TorrentHandle::new(h1.clone(), u1),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s1 = app.state.snapshot(&h1).await.unwrap();
+        let s1 = app.state.torrents.get(&h1).await.unwrap();
         assert_eq!(s1.state, TorrentState::Error);
         assert!(s1.error.unwrap().contains("Déverrouillage impossible"));
         assert_eq!(s1.availability, Availability::Available);
@@ -920,13 +807,12 @@ mod tests {
         let h2 = insert(&app, t2).await;
         run_download(
             app.state.clone(),
-            h2.clone(),
-            u2,
+            TorrentHandle::new(h2.clone(), u2),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s2 = app.state.snapshot(&h2).await.unwrap();
+        let s2 = app.state.torrents.get(&h2).await.unwrap();
         assert_eq!(s2.state, TorrentState::Error);
         assert!(s2.error.unwrap().contains("HTTP 500"));
         assert!(!save.join("fail.mkv.part").exists());
@@ -956,13 +842,12 @@ mod tests {
         let h3 = insert(&app, t3).await;
         run_download(
             app.state.clone(),
-            h3.clone(),
-            u3,
+            TorrentHandle::new(h3.clone(), u3),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s3 = app.state.snapshot(&h3).await.unwrap();
+        let s3 = app.state.torrents.get(&h3).await.unwrap();
         assert_eq!(s3.state, TorrentState::Error);
         assert!(s3.error.unwrap().contains("incomplet"));
         assert_eq!(s3.downloaded, 100000);
@@ -1001,14 +886,13 @@ mod tests {
         let hash = insert(&app, t).await;
         run_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
 
-        let s = app.state.snapshot(&hash).await.unwrap();
+        let s = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(s.state, TorrentState::Completed);
         assert_eq!(s.files[0].downloaded, 200000);
         let reqs = mock.with_inner(|s| s.download_requests.clone());
@@ -1050,13 +934,12 @@ mod tests {
         let h1 = insert(&app, t1).await;
         run_download(
             app.state.clone(),
-            h1.clone(),
-            u1,
+            TorrentHandle::new(h1.clone(), u1),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s1 = app.state.snapshot(&h1).await.unwrap();
+        let s1 = app.state.torrents.get(&h1).await.unwrap();
         assert_eq!(s1.state, TorrentState::Completed);
         assert_eq!(s1.files[0].status, FileStatus::Done);
 
@@ -1077,13 +960,12 @@ mod tests {
         let h2 = insert(&app, t2).await;
         run_download(
             app.state.clone(),
-            h2.clone(),
-            u2,
+            TorrentHandle::new(h2.clone(), u2),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s2 = app.state.snapshot(&h2).await.unwrap();
+        let s2 = app.state.torrents.get(&h2).await.unwrap();
         assert_eq!(s2.state, TorrentState::Completed);
         let data = tokio::fs::read(save.join("fullpart.mkv")).await.unwrap();
         assert_eq!(data, vec![b'P'; 1000]);
@@ -1113,13 +995,12 @@ mod tests {
         let hash = insert(&app, t).await;
         run_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        let s = app.state.snapshot(&hash).await.unwrap();
+        let s = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(s.state, TorrentState::Completed);
         assert_eq!(s.files[0].status, FileStatus::Done);
         assert_eq!(s.files[0].downloaded, 1234);
@@ -1131,6 +1012,73 @@ mod tests {
                 .len(),
             1234
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_download_extraction_runs_only_for_archives() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.register_link("https://alldebrid.com/f/plain", "plain.mkv", 1000, b'M');
+            s.register_link("https://alldebrid.com/f/pack", "pack.zip", 1000, b'Z');
+        });
+        let save = app.dir.child("downloads");
+
+        // Extraction demandée mais aucune archive : le job se termine normalement.
+        let u1 = uid();
+        let mut t1 = make_torrent(
+            &"c".repeat(40),
+            &u1,
+            &save,
+            &save,
+            &save.join("plain.mkv"),
+            vec![file(
+                "plain.mkv",
+                "https://alldebrid.com/f/plain",
+                1000,
+                true,
+            )],
+        );
+        t1.extract = true;
+        let h1 = insert(&app, t1).await;
+        run_download(
+            app.state.clone(),
+            TorrentHandle::new(h1.clone(), u1),
+            "test-token".into(),
+            CancellationToken::new(),
+        )
+        .await;
+        let s1 = app.state.torrents.get(&h1).await.unwrap();
+        assert_eq!(s1.state, TorrentState::Completed);
+        assert_eq!(s1.files.len(), 1);
+        assert_eq!(s1.files[0].rel_path, "plain.mkv");
+
+        // Archive illisible : l'étape d'extraction échoue après le téléchargement.
+        let u2 = uid();
+        let mut t2 = make_torrent(
+            &"d".repeat(40),
+            &u2,
+            &save,
+            &save,
+            &save.join("pack.zip"),
+            vec![file("pack.zip", "https://alldebrid.com/f/pack", 1000, true)],
+        );
+        t2.extract = true;
+        t2.extract_extensions = vec!["mkv".into()];
+        let h2 = insert(&app, t2).await;
+        run_download(
+            app.state.clone(),
+            TorrentHandle::new(h2.clone(), u2),
+            "test-token".into(),
+            CancellationToken::new(),
+        )
+        .await;
+        let s2 = app.state.torrents.get(&h2).await.unwrap();
+        assert_eq!(s2.state, TorrentState::Error);
+        assert_eq!(s2.ad_status, "Extraction des archives…");
+        assert!(s2.error.unwrap().contains("Extraction impossible"));
+        assert_eq!(s2.files[0].status, FileStatus::Done);
+        assert!(save.join("pack.zip").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1182,13 +1130,12 @@ mod tests {
         cancel.cancel();
         run_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             cancel,
         )
         .await;
-        let s = app.state.snapshot(&hash).await.unwrap();
+        let s = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(s.state, TorrentState::Paused);
         assert!(s.paused);
         assert_eq!(s.files[0].status, FileStatus::Pending);
@@ -1233,15 +1180,14 @@ mod tests {
         );
         spawn_download(
             app.state.clone(),
-            hash.clone(),
-            u,
+            TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
             control_id,
             cancel,
         );
         let mut done = false;
         for _ in 0..200 {
-            let snapshot = app.state.snapshot(&hash).await.unwrap();
+            let snapshot = app.state.torrents.get(&hash).await.unwrap();
             let finished = snapshot.state == TorrentState::Completed;
             let control_gone = !app.state.controls.lock().unwrap().contains_key(&hash);
             if finished && control_gone {
@@ -1262,7 +1208,7 @@ mod tests {
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use crate::model::Torrent;
+    use crate::model::{Availability, TorrentState};
     use crate::test_support::{MockAd, TestApp};
     use uuid::Uuid;
 
@@ -1296,16 +1242,15 @@ mod security_tests {
             }],
             ..Default::default()
         };
-        app.state.torrents.write().await.insert(hash.clone(), t);
+        app.state.torrents.insert(t).await;
         run_download(
             app.state.clone(),
-            hash.clone(),
-            uid,
+            TorrentHandle::new(hash.clone(), uid),
             "test-token".into(),
             CancellationToken::new(),
         )
         .await;
-        app.state.snapshot(&hash).await.unwrap()
+        app.state.torrents.get(&hash).await.unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

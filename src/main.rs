@@ -1,20 +1,27 @@
 #![recursion_limit = "512"]
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
+mod ad_account;
 mod alldebrid;
 mod api;
 mod auth;
 mod config;
 mod downloader;
 mod extract;
+mod files_plan;
+mod magnet;
 mod manager;
 mod model;
+mod net_guard;
 mod ops;
 mod qbittorrent;
+mod sessions;
 mod state;
+mod stats;
 mod storage;
 #[cfg(test)]
 mod test_support;
+mod torrent_store;
 mod web;
 
 use axum::Router;
@@ -322,7 +329,8 @@ async fn main() {
     .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
         state_shutdown.log("INFO", "Arrêt du serveur…");
-        state_shutdown.save().await;
+        // Écrit les mutations différées (progression, statuts AllDebrid…).
+        state_shutdown.torrents.flush().await;
     })
     .await
     {

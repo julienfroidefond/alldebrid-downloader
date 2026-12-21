@@ -29,7 +29,7 @@ fn ok_text(body: &'static str) -> Response {
 fn summarize_add_input(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.to_ascii_lowercase().starts_with("magnet:") {
-        if let Some((_, parsed)) = ops::normalize_magnet(trimmed) {
+        if let Some((_, parsed)) = crate::magnet::normalize_magnet(trimmed) {
             return format!("magnet btih={} ({} caractères)", parsed.hash, trimmed.len());
         }
         return format!("magnet invalide ({} caractères)", trimmed.len());
@@ -73,13 +73,9 @@ fn split_hashes(s: &str) -> Vec<String> {
 }
 
 fn torrent_to_qbit(t: &Torrent) -> Value {
-    let size = if t.size > 0 { t.size } else { t.total_size };
+    let size = t.effective_size();
     let progress = t.progress();
-    let downloaded = if t.state == TorrentState::Completed && size > 0 {
-        size
-    } else {
-        t.downloaded
-    };
+    let downloaded = t.effective_downloaded();
     let ratio = if t.state == TorrentState::Completed {
         1.0
     } else {
@@ -88,11 +84,6 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
     let amount_left = size.saturating_sub(downloaded);
     let eta = t.eta_seconds().map(|e| e as i64).unwrap_or(8640000);
     let now_ts = now();
-    let content_path = if t.content_path.is_empty() {
-        t.save_path.clone()
-    } else {
-        t.content_path.clone()
-    };
     let availability = match t.availability {
         Availability::Available => 1.0,
         _ => 0.0,
@@ -132,7 +123,7 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
         "ratio_limit": 1.0,
         "alt_speed": false,
         "last_activity": t.last_activity,
-        "content_path": content_path,
+        "content_path": t.effective_content_path(),
         "root_path": &t.save_path,
         "amount_left": amount_left,
         "auto_tmm": false,
@@ -185,7 +176,7 @@ pub async fn login(
     let password = form.get("password").cloned().unwrap_or_default();
     let throttle_key = format!("{peer_ip}|{username}");
 
-    if let Some(retry_after) = state.login_retry_after(&throttle_key) {
+    if let Some(retry_after) = state.sessions.login_retry_after(&throttle_key) {
         state.log(
             "WARN",
             format!(
@@ -211,7 +202,7 @@ pub async fn login(
         user_ok && pass_ok
     };
     if !valid {
-        state.record_login_failure(&throttle_key);
+        state.sessions.record_login_failure(&throttle_key);
         state.log(
             "WARN",
             format!("Échec de connexion pour « {username} » (ip {peer_ip})"),
@@ -223,8 +214,8 @@ pub async fn login(
         )
             .into_response();
     }
-    state.record_login_success(&throttle_key);
-    let token = state.create_session().await;
+    state.sessions.record_login_success(&throttle_key);
+    let token = state.sessions.create_session().await;
     let secure = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -240,7 +231,7 @@ pub async fn login(
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
     }
-    if state.should_log_login_success(&throttle_key) {
+    if state.sessions.should_log_login_success(&throttle_key) {
         state.log(
             "INFO",
             format!("Connexion réussie : {username} (ip {peer_ip})"),
@@ -251,7 +242,7 @@ pub async fn login(
 
 pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie_value(&headers, "SID") {
-        state.drop_session(&token).await;
+        state.sessions.drop_session(&token).await;
     }
     let mut resp = ok_text("Ok.");
     resp.headers_mut().insert(
@@ -392,8 +383,8 @@ pub async fn torrents_info(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let map = state.torrents.read().await.clone();
-    let mut list: Vec<&Torrent> = map.values().collect();
+    let torrents = state.torrents.list().await;
+    let mut list: Vec<&Torrent> = torrents.iter().collect();
 
     if let Some(h) = q.get("hashes") {
         let set: HashSet<String> = split_hashes(h).into_iter().collect();
@@ -664,16 +655,7 @@ pub async fn torrents_set_category(
         .trim()
         .to_string();
     if !hashes.is_empty() {
-        let mut map = state.torrents.write().await;
-        for h in &hashes {
-            if let Some(t) = map.get_mut(h) {
-                t.category = category.clone();
-            }
-        }
-        drop(map);
-        state.rid.fetch_add(1, Ordering::Relaxed);
-        state.notify_worker();
-        state.save().await;
+        ops::set_category(&state, &hashes, &category).await;
     }
     ok_text("Ok.")
 }
@@ -686,7 +668,7 @@ pub async fn torrents_files(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.snapshot(&hash).await else {
+    let Some(t) = state.torrents.get(&hash).await else {
         return Json(json!([]));
     };
     let files: Vec<Value> = t
@@ -724,16 +706,12 @@ pub async fn torrents_properties(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.snapshot(&hash).await else {
+    let Some(t) = state.torrents.get(&hash).await else {
         return (StatusCode::NOT_FOUND, "Torrent not found").into_response();
     };
-    let size = if t.size > 0 { t.size } else { t.total_size };
+    let size = t.effective_size();
     let progress = t.progress();
-    let downloaded = if t.state == TorrentState::Completed && size > 0 {
-        size
-    } else {
-        t.downloaded
-    };
+    let downloaded = t.effective_downloaded();
     let now_ts = now();
     Json(json!({
         "hash": &t.hash,
@@ -787,7 +765,7 @@ pub async fn torrents_trackers(
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let Some(t) = state.snapshot(&hash).await else {
+    let Some(t) = state.torrents.get(&hash).await else {
         return Json(json!([]));
     };
     let mut trackers: Vec<Value> = Vec::new();
@@ -931,15 +909,15 @@ pub async fn remove_categories(
 // Transfert / Sync
 // ---------------------------------------------------------------------------
 
-fn transfer_info_value(state: &AppState, torrents: &HashMap<String, Torrent>) -> Value {
+fn transfer_info_value(state: &AppState, torrents: &[Torrent]) -> Value {
     let _ = state;
     let dl_speed: u64 = torrents
-        .values()
+        .iter()
         .filter(|t| t.state == TorrentState::Downloading)
         .map(|t| t.dlspeed)
         .sum();
     let dl_data: u64 = torrents
-        .values()
+        .iter()
         .filter(|t| t.state == TorrentState::Downloading)
         .map(|t| t.downloaded)
         .sum();
@@ -960,7 +938,7 @@ fn transfer_info_value(state: &AppState, torrents: &HashMap<String, Torrent>) ->
 }
 
 pub async fn transfer_info(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let torrents = state.torrents.read().await.clone();
+    let torrents = state.torrents.list().await;
     Json(transfer_info_value(&state, &torrents))
 }
 
@@ -968,7 +946,7 @@ pub async fn sync_maindata(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
-    let torrents = state.torrents.read().await.clone();
+    let torrents = state.torrents.list().await;
     let cur = state.rid.load(Ordering::Relaxed);
     if let Some(rid) = q.get("rid").and_then(|s| s.parse::<u64>().ok())
         && rid == cur
@@ -978,8 +956,8 @@ pub async fn sync_maindata(
     }
     let cfg = state.config.read().await.clone();
     let mut torrents_map = serde_json::Map::new();
-    for (hash, t) in &torrents {
-        torrents_map.insert(hash.clone(), torrent_to_qbit(t));
+    for t in &torrents {
+        torrents_map.insert(t.hash.clone(), torrent_to_qbit(t));
     }
     let mut cats = serde_json::Map::new();
     for (name, cat) in &cfg.categories {
@@ -1051,7 +1029,7 @@ mod tests {
     }
 
     async fn insert(app: &TestApp, t: Torrent) {
-        app.state.torrents.write().await.insert(t.hash.clone(), t);
+        app.state.torrents.insert(t).await;
     }
 
     fn file(
@@ -1489,15 +1467,14 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "Ok.");
         {
-            let map = app.state.torrents.read().await;
-            assert_eq!(map.len(), 2);
-            let t = map.get(&"1".repeat(40)).unwrap();
+            assert_eq!(app.state.torrents.list().await.len(), 2);
+            let t = app.state.torrents.get(&"1".repeat(40)).await.unwrap();
             assert!(t.paused);
             assert_eq!(t.state, TorrentState::Paused);
             assert_eq!(t.category, "tv");
             assert_eq!(t.tags, "sonarr, auto");
             assert_eq!(t.save_path, dest_str);
-            let s = map.get(&"2".repeat(40)).unwrap();
+            let s = app.state.torrents.get(&"2".repeat(40)).await.unwrap();
             assert!(!s.ad_ready);
         }
 
@@ -1520,10 +1497,8 @@ mod tests {
         let has_file = app
             .state
             .torrents
-            .read()
-            .await
-            .values()
-            .any(|t| t.name == "file-torrent" && t.category == "movies");
+            .read(|mut ts| ts.any(|t| t.name == "file-torrent" && t.category == "movies"))
+            .await;
         assert!(has_file);
         assert_eq!(mock.with_inner(|s| s.file_upload_count), 1);
         assert!(mock.with_inner(|s| s.file_upload_bodies[0].len()) > 10);
@@ -1589,13 +1564,7 @@ mod tests {
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "Ok.");
-        assert!(
-            app.state
-                .torrents
-                .read()
-                .await
-                .contains_key(&"1".repeat(40))
-        );
+        assert!(app.state.torrents.get(&"1".repeat(40)).await.is_some());
         let logs = app.state.logs.lock().unwrap();
         assert!(logs.iter().any(|entry| {
             entry
@@ -1628,7 +1597,7 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
-        let cur = app.state.snapshot(&hash).await.unwrap();
+        let cur = app.state.torrents.get(&hash).await.unwrap();
         assert_eq!(cur.state, TorrentState::Paused);
         assert!(cur.paused);
 
@@ -1643,7 +1612,7 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
         assert_eq!(
-            app.state.snapshot(&hash).await.unwrap().state,
+            app.state.torrents.get(&hash).await.unwrap().state,
             TorrentState::Queued
         );
 
@@ -1654,7 +1623,7 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
         assert_eq!(
-            app.state.snapshot(&hash).await.unwrap().state,
+            app.state.torrents.get(&hash).await.unwrap().state,
             TorrentState::Paused
         );
 
@@ -1669,7 +1638,7 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
         assert_eq!(
-            app.state.snapshot(&hash).await.unwrap().state,
+            app.state.torrents.get(&hash).await.unwrap().state,
             TorrentState::Queued
         );
 
@@ -1688,7 +1657,10 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
-        assert_eq!(app.state.snapshot(&hash).await.unwrap().category, "anime");
+        assert_eq!(
+            app.state.torrents.get(&hash).await.unwrap().category,
+            "anime"
+        );
 
         // Suppression avec fichiers + magnet AllDebrid
         let save = app.dir.child("downloads");
@@ -1718,7 +1690,7 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
-        assert!(app.state.snapshot(&del_hash).await.is_none());
+        assert!(app.state.torrents.get(&del_hash).await.is_none());
         assert!(!f.exists());
         let mut deleted = false;
         for _ in 0..50 {
@@ -1770,7 +1742,8 @@ mod tests {
         let hash = "d".repeat(40);
         let mut t = torrent(&hash, "details");
         t.state = TorrentState::Downloading;
-        t.size = 210;
+        // Taille sélectionnée (200) = somme des fichiers sélectionnés.
+        t.size = 200;
         t.total_size = 210;
         t.downloaded = 150;
         t.seeders = Some(4);
@@ -1825,7 +1798,7 @@ mod tests {
         let props = body_json(resp).await;
         assert_eq!(props["hash"], hash);
         assert_eq!(props["name"], "details");
-        assert_eq!(props["total_size"], 210);
+        assert_eq!(props["total_size"], 200);
         assert_eq!(props["total_downloaded"], 150);
         assert_eq!(props["dl_speed"], 0);
         assert_eq!(props["eta"], 8640000);
@@ -1834,7 +1807,7 @@ mod tests {
         assert_eq!(props["seeds"], 4);
         assert_eq!(props["seeds_total"], 4);
         assert_eq!(props["peers"], 4);
-        assert!((props["progress"].as_f64().unwrap() - 150.0 / 210.0).abs() < 1e-9);
+        assert!((props["progress"].as_f64().unwrap() - 150.0 / 200.0).abs() < 1e-9);
 
         let resp = send(
             &router,
@@ -2101,7 +2074,7 @@ mod security_tests {
         );
 
         // Après levée du verrouillage, la connexion redevient possible.
-        app.state.login_attempts.lock().unwrap().clear();
+        app.state.sessions.record_login_success("unknown|admin");
         let resp = send(
             &router,
             post_form(
