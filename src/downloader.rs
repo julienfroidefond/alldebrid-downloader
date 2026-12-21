@@ -59,7 +59,7 @@ async fn run_download(
     if t.uid != h.uid() {
         return;
     }
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let ad = state.alldebrid(token);
     let base_dir = PathBuf::from(if t.base_dir.is_empty() {
         &t.save_path
@@ -88,7 +88,7 @@ async fn run_download(
         return;
     }
 
-    let parallelism = cfg.download_parallelism.clamp(1, 8);
+    let parallelism = cfg.download_parallelism;
     let mut queue = selected_indices.into_iter();
     let mut set: tokio::task::JoinSet<(usize, Result<(), String>)> = tokio::task::JoinSet::new();
     let mut first_error: Option<String> = None;
@@ -311,7 +311,7 @@ async fn send_direct_request(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, String> {
     let mut current = url::Url::parse(raw_url).map_err(|e| format!("URL invalide : {e}"))?;
-    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    let allow_private = state.private_url_fetch_allowed();
     for attempt in 0..=MAX_DIRECT_REDIRECTS {
         let (host, addrs) =
             crate::net_guard::resolve_public_target(&current, allow_private).await?;

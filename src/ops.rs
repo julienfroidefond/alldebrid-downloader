@@ -99,7 +99,7 @@ pub async fn add_magnet(
 ) -> Result<String, String> {
     let (magnet, parsed) =
         normalize_magnet(raw_magnet).ok_or_else(|| "Lien magnet invalide".to_string())?;
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
 
     // Doublon : on renvoie le hash existant sauf si l'ancien est en erreur.
     if let Some(existing) = state.torrents.get(&parsed.hash).await {
@@ -203,7 +203,7 @@ pub async fn add_torrent_file(
     bytes: Vec<u8>,
     opts: AddOptions,
 ) -> Result<String, String> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
         return Err("Clé API AllDebrid non configurée".to_string());
@@ -275,7 +275,7 @@ pub async fn add_any(
     }
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+        let allow_private = state.private_url_fetch_allowed();
         let (filename, bytes) = fetch_torrent_url(s, allow_private).await?;
         return add_torrent_file(state, &filename, bytes, opts).await;
     }
@@ -306,13 +306,18 @@ pub async fn add_direct(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL contenant des identifiants refusée".to_string());
     }
-    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    let allow_private = state.private_url_fetch_allowed();
     resolve_public_target(&parsed, allow_private).await?;
     let link_via = match via {
         "direct" | "alldebrid" => via,
         _ => return Err("Mode de lien invalide".to_string()),
     };
-    if link_via == "alldebrid" && state.config.read().await.alldebrid_token.trim().is_empty() {
+    if link_via == "alldebrid"
+        && state
+            .config
+            .read(|c| c.alldebrid_token.trim().is_empty())
+            .await
+    {
         return Err("Clé API AllDebrid non configurée".to_string());
     }
     let hash = format!(
@@ -321,7 +326,7 @@ pub async fn add_direct(
         uuid::Uuid::new_v4().simple()
     )[..40]
         .to_string();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let category = opts.category.trim().to_string();
     let save_path = cfg.resolve_save_path(&category, &opts.save_path);
     let clean_name = sanitize_component(filename.trim());
@@ -440,7 +445,7 @@ async fn delete_torrent_files(t: &Torrent) {
 pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_files: bool) {
     let targets = resolve_hashes(state, hashes).await;
     let removed = state.torrents.remove_many(&targets).await;
-    let token = state.config.read().await.alldebrid_token.clone();
+    let token = state.config.read(|c| c.alldebrid_token.clone()).await;
     for t in removed {
         {
             let mut controls = state.controls.lock().unwrap();
@@ -581,7 +586,10 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
         return Ok(());
     }
 
-    let token = state.config.read().await.alldebrid_token.trim().to_string();
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
     if token.is_empty() {
         return Err("Clé API AllDebrid non configurée".to_string());
     }
@@ -734,7 +742,7 @@ mod ops_more_tests {
         let magnet = format!("magnet:?xt=urn:btih:{}&dn=err-add", "3".repeat(40));
 
         // Jeton manquant : l'entrée est créée en erreur pour l'interface.
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let err = add_magnet(&app.state, &magnet, opts()).await.unwrap_err();
         assert!(err.contains("Clé API AllDebrid non configurée"));
         let t = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
@@ -744,7 +752,14 @@ mod ops_more_tests {
         assert_eq!(mock.with_inner(|s| s.upload_count), 0);
 
         // Jeton restauré, erreur API AllDebrid.
-        app.state.config.write().await.alldebrid_token = "test-token".into();
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                alldebrid_token: Some(crate::config::TokenUpdate::Set("test-token".into())),
+                ..Default::default()
+            },
+        )
+        .await;
         mock.with_inner(|s| {
             s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "Too many".into()));
         });
@@ -807,7 +822,7 @@ mod ops_more_tests {
             .unwrap_err();
         assert!(err.contains("bad torrent"));
 
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let err = add_torrent_file(&app.state, "x.torrent", vec![1], o)
             .await
             .unwrap_err();
@@ -1231,7 +1246,7 @@ mod ops_more_tests {
         assert_eq!(t.name, "reupload");
 
         // Jeton manquant.
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         app.state
             .torrents
             .edit(&"c".repeat(40), |t| {

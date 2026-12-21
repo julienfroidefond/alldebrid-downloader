@@ -1,5 +1,5 @@
 use crate::auth::cookie_value;
-use crate::config::{CategoryConfig, absolutize, constant_time_eq};
+use crate::config::{ConfigError, ConfigPatch, constant_time_eq};
 use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::AppState;
@@ -195,12 +195,14 @@ pub async fn login(
         return resp;
     }
 
-    let valid = {
-        let cfg = state.config.read().await;
-        let user_ok = constant_time_eq(&username, &cfg.web_username);
-        let pass_ok = cfg.verify_web_password(&password);
-        user_ok && pass_ok
-    };
+    let valid = state
+        .config
+        .read(|cfg| {
+            let user_ok = constant_time_eq(&username, &cfg.web_username);
+            let pass_ok = cfg.verify_web_password(&password);
+            user_ok && pass_ok
+        })
+        .await;
     if !valid {
         state.sessions.record_login_failure(&throttle_key);
         state.log(
@@ -275,7 +277,7 @@ pub async fn build_info() -> Json<Value> {
 }
 
 pub async fn preferences(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let now_ts = now();
     Json(json!({
         "save_path": cfg.default_save_path,
@@ -342,33 +344,30 @@ pub async fn set_preferences(
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return (StatusCode::BAD_REQUEST, "Invalid json").into_response();
     };
-    let mut changed = false;
-    {
-        let mut cfg = state.config.write().await;
-        if let Some(sp) = v.get("save_path").and_then(|x| x.as_str())
-            && !sp.trim().is_empty()
-        {
-            cfg.default_save_path = absolutize(sp);
-            changed = true;
+    let patch = ConfigPatch {
+        default_save_path: v
+            .get("save_path")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        max_concurrent_downloads: v
+            .get("max_active_downloads")
+            .and_then(|x| x.as_u64())
+            .map(|m| m as usize),
+        add_paused_default: v.get("start_paused").and_then(|x| x.as_bool()),
+        web_username: v
+            .get("web_ui_username")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    let changed = match state.config.apply(patch).await {
+        Ok(changes) => changes.changed,
+        Err(e) => {
+            state.log("ERROR", e.to_string());
+            false
         }
-        if let Some(m) = v.get("max_active_downloads").and_then(|x| x.as_u64()) {
-            cfg.max_concurrent_downloads = (m as usize).clamp(1, 20);
-            changed = true;
-        }
-        if let Some(p) = v.get("start_paused").and_then(|x| x.as_bool()) {
-            cfg.add_paused_default = p;
-            changed = true;
-        }
-        if let Some(u) = v.get("web_ui_username").and_then(|x| x.as_str())
-            && !u.trim().is_empty()
-            && u != cfg.web_username
-        {
-            cfg.web_username = u.trim().to_string();
-            changed = true;
-        }
-    }
+    };
     if changed {
-        state.save_config().await;
         state.log("INFO", "Préférences mises à jour via l'API qBittorrent");
         state.notify_worker();
     }
@@ -805,7 +804,7 @@ pub async fn torrents_trackers(
 // ---------------------------------------------------------------------------
 
 pub async fn categories(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let mut map = serde_json::Map::new();
     for (name, cat) in &cfg.categories {
         map.insert(
@@ -825,28 +824,15 @@ pub async fn create_category(
     State(state): State<Arc<AppState>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let name = form
-        .get("category")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+    let name = form.get("category").map(String::as_str).unwrap_or_default();
+    let save_path = form.get("savePath").map(String::as_str).unwrap_or_default();
+    match state.config.set_category(name, save_path).await {
+        Ok(name) => state.log("INFO", format!("Catégorie créée : {name}")),
+        Err(ConfigError::MissingCategory) => {
+            return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+        }
+        Err(e) => state.log("ERROR", e.to_string()),
     }
-    let save_path = form.get("savePath").cloned().unwrap_or_default();
-    let save_path = if save_path.trim().is_empty() {
-        String::new()
-    } else {
-        absolutize(&save_path)
-    };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.categories
-            .insert(name.clone(), CategoryConfig { save_path });
-    }
-    state.save_config().await;
-    state.log("INFO", format!("Catégorie créée : {name}"));
     ok_text("Ok.")
 }
 
@@ -854,28 +840,15 @@ pub async fn edit_category(
     State(state): State<Arc<AppState>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let name = form
-        .get("category")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+    let name = form.get("category").map(String::as_str).unwrap_or_default();
+    let save_path = form.get("savePath").map(String::as_str).unwrap_or_default();
+    match state.config.set_category(name, save_path).await {
+        Ok(name) => state.log("INFO", format!("Catégorie modifiée : {name}")),
+        Err(ConfigError::MissingCategory) => {
+            return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+        }
+        Err(e) => state.log("ERROR", e.to_string()),
     }
-    let save_path = form.get("savePath").cloned().unwrap_or_default();
-    let save_path = if save_path.trim().is_empty() {
-        String::new()
-    } else {
-        absolutize(&save_path)
-    };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.categories
-            .insert(name.clone(), CategoryConfig { save_path });
-    }
-    state.save_config().await;
-    state.log("INFO", format!("Catégorie modifiée : {name}"));
     ok_text("Ok.")
 }
 
@@ -889,14 +862,9 @@ pub async fn remove_categories(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    {
-        let mut cfg = state.config.write().await;
-        for n in &names {
-            cfg.categories.remove(n);
-        }
-    }
-    state.save_config().await;
-    if !names.is_empty() {
+    if let Err(e) = state.config.remove_categories(&names).await {
+        state.log("ERROR", e.to_string());
+    } else if !names.is_empty() {
         state.log(
             "INFO",
             format!("Catégorie(s) supprimée(s) : {}", names.join(", ")),
@@ -954,7 +922,7 @@ pub async fn sync_maindata(
     {
         return Json(json!({"rid": cur}));
     }
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let mut torrents_map = serde_json::Map::new();
     for t in &torrents {
         torrents_map.insert(t.hash.clone(), torrent_to_qbit(t));
@@ -1133,7 +1101,7 @@ mod tests {
         let prefs = body_json(resp).await;
         assert_eq!(
             prefs["save_path"],
-            app.state.config.read().await.default_save_path.as_str()
+            app.state.config.get().await.default_save_path.as_str()
         );
         assert_eq!(prefs["max_active_downloads"], 2);
         assert_eq!(prefs["start_paused"], false);
@@ -1162,7 +1130,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "Ok.");
         {
-            let cfg = app.state.config.read().await;
+            let cfg = app.state.config.get().await;
             assert_eq!(cfg.max_concurrent_downloads, 7);
             assert!(cfg.add_paused_default);
             assert_eq!(cfg.web_username, "boss");
@@ -1910,7 +1878,7 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
         assert_eq!(
-            app.state.config.read().await.categories["tv"].save_path,
+            app.state.config.get().await.categories["tv"].save_path,
             new_path
         );
 
@@ -1935,10 +1903,10 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
-        assert!(app.state.config.read().await.categories.is_empty());
+        assert!(app.state.config.get().await.categories.is_empty());
 
         // La configuration a bien été sauvegardée sur disque.
-        let loaded = crate::config::Config::load(&app.state.config_path);
+        let loaded = crate::config::Config::load(&app.dir.child("config.json"));
         assert!(loaded.categories.is_empty());
     }
 
