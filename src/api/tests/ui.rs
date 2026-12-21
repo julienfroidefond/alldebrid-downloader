@@ -89,6 +89,64 @@ async fn ui_add_torrent_lines_category_paused_and_errors() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_add_direct_accepts_form_payload_without_token() {
+    let mock = MockAd::start().await;
+    let app = TestApp::new(&mock).await;
+    crate::test_support::clear_ad_token(&app.state).await;
+    let router = app.router();
+    let cookie = app.session_cookie().await;
+
+    // Charge utile envoyée par le formulaire « Fichier direct ».
+    let payload = json!({
+        "url": "http://127.0.0.1:9/films/demo.mkv",
+        "via": "direct",
+        "category": "films",
+        "save_path": "",
+        "tags": "a, b",
+        "paused": true
+    });
+    let resp = send(
+        &router,
+        post_json("/api/ui/direct/add", Some(&cookie), &payload),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["ok"], true);
+    let hash = v["hash"].as_str().unwrap().to_string();
+    assert_eq!(hash.len(), 40);
+    let t = app.state.torrents.get(&hash).await.unwrap();
+    assert_eq!(t.files.len(), 1);
+    assert_eq!(t.files[0].name, "demo.mkv");
+    assert_eq!(t.files[0].link_via, "direct");
+    assert_eq!(t.category, "films");
+    assert_eq!(t.tags, "a, b");
+    assert!(t.paused);
+    // Aucun appel AllDebrid pour un lien direct.
+    assert_eq!(mock.with_inner(|s| s.upload_count), 0);
+
+    // via=alldebrid sans jeton : refus explicite.
+    let resp = send(
+        &router,
+        post_json(
+            "/api/ui/direct/add",
+            Some(&cookie),
+            &json!({"url": "http://127.0.0.1:9/demo.mkv", "via": "alldebrid"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v = body_json(resp).await;
+    assert_eq!(v["ok"], false);
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("Clé API AllDebrid non configurée")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui_retry_logs_and_auth_enforcement() {
     let mock = MockAd::start().await;
     let app = TestApp::new(&mock).await;

@@ -1525,6 +1525,9 @@ input.choice-input {
   display: grid;
   gap: 16px;
 }
+.add > .segmented {
+  justify-self: start;
+}
 .dropzone {
   display: flex;
   align-items: center;
