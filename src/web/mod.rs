@@ -1,11 +1,11 @@
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-const CSS: &str = include_str!("../assets/style.css");
-const REACT_INDEX: &str = include_str!("../frontend/dist/index.html");
-const REACT_JS: &str = include_str!("../frontend/dist/react-app.js");
-const FAVICON: &str = include_str!("../assets/favicon.svg");
-const MANIFEST: &str = include_str!("../assets/site.webmanifest");
+const CSS: &str = include_str!("../../assets/style.css");
+const REACT_INDEX: &str = include_str!("../../frontend/dist/index.html");
+const REACT_JS: &str = include_str!("../../frontend/dist/react-app.js");
+const FAVICON: &str = include_str!("../../assets/favicon.svg");
+const MANIFEST: &str = include_str!("../../assets/site.webmanifest");
 
 pub async fn css() -> Response {
     (
@@ -75,7 +75,7 @@ pub async fn manifest() -> Response {
 }
 
 pub async fn apple_touch_icon() -> Response {
-    let bytes = include_bytes!("../assets/apple-touch-icon.png");
+    let bytes = include_bytes!("../../assets/apple-touch-icon.png");
     (
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -87,7 +87,7 @@ pub async fn apple_touch_icon() -> Response {
 }
 
 pub async fn font_display() -> Response {
-    let bytes = include_bytes!("../assets/fonts/bricolage-grotesque.woff2");
+    let bytes = include_bytes!("../../assets/fonts/bricolage-grotesque.woff2");
     (
         [
             (header::CONTENT_TYPE, "font/woff2"),
