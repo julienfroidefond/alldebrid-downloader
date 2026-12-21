@@ -14,7 +14,9 @@ mod model;
 mod net_guard;
 mod ops;
 mod qbittorrent;
+mod sessions;
 mod state;
+mod stats;
 mod storage;
 #[cfg(test)]
 mod test_support;

@@ -223,8 +223,8 @@ pub async fn statistics(
     let since = now() - range;
     // ~720 points maximum, jamais moins que la période d'échantillonnage (10 s).
     let bucket = (range / 720).max(10);
-    let samples = state.stats_samples(since, bucket).await;
-    let (history, totals) = state.history(since).await;
+    let samples = state.stats.samples(since, bucket).await;
+    let (history, totals) = state.stats.history(since).await;
     Json(json!({
         "range": range,
         "bucket": bucket,
@@ -453,7 +453,10 @@ pub async fn settings_update(
     }
     if credentials_changed {
         let current = cookie_value(&headers, "SID");
-        state.revoke_other_sessions(current.as_deref()).await;
+        state
+            .sessions
+            .revoke_other_sessions(current.as_deref())
+            .await;
         state.log(
             "INFO",
             "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
@@ -836,11 +839,12 @@ mod tests {
         done.added_on = now() - 600;
         done.ready_on = Some(now() - 300);
         done.completion_on = Some(now() - 60);
-        app.state.record_completion(&done).await;
+        app.state.stats.record_completion(&done).await;
         // Idempotent : la même complétion n'est comptée qu'une fois.
-        app.state.record_completion(&done).await;
+        app.state.stats.record_completion(&done).await;
         // Un torrent non terminé n'entre pas dans l'historique.
         app.state
+            .stats
             .record_completion(&torrent(&"b".repeat(40), "pending"))
             .await;
         app.state.record_stats_sample().await;

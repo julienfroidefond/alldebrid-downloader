@@ -287,7 +287,7 @@ async fn run_download(
     }
     state.rid.fetch_add(1, Ordering::Relaxed);
     if let Some(t) = &finished {
-        state.record_completion(t).await;
+        state.stats.record_completion(t).await;
     }
     if all_done {
         state.log("INFO", format!("Téléchargement terminé : {name}"));

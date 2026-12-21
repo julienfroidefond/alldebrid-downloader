@@ -819,7 +819,7 @@ impl TestApp {
     }
 
     pub async fn session_cookie(&self) -> String {
-        let token = self.state.create_session().await;
+        let token = self.state.sessions.create_session().await;
         format!("SID={token}")
     }
 }
