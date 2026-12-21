@@ -1,6 +1,6 @@
 use crate::alldebrid::AdUserInfo;
 use crate::auth::{cookie_value, is_authenticated};
-use crate::config::{CategoryConfig, absolutize, normalize_extensions};
+use crate::config::{ConfigPatch, TokenChange, TokenUpdate};
 use crate::manager::refresh_alldebrid_user;
 use crate::model::{Availability, Phase, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
@@ -13,12 +13,11 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     let authed = is_authenticated(&state, &headers).await;
     let username = if authed {
-        Some(state.config.read().await.web_username.clone())
+        Some(state.config.read(|c| c.web_username.clone()).await)
     } else {
         None
     };
@@ -112,7 +111,7 @@ fn disk_space(path: &str) -> (u64, u64) {
 }
 
 pub async fn dashboard(State(state): State<Arc<AppState>>) -> Json<Dashboard> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let (mut views, counts, dl_speed, downloaded) = state
         .torrents
         .read(|ts| {
@@ -268,7 +267,7 @@ pub struct SettingsView {
 }
 
 async fn build_settings(state: &Arc<AppState>) -> SettingsView {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim();
     let hint = if token.is_empty() {
         String::new()
@@ -354,127 +353,60 @@ pub async fn settings_update(
     headers: HeaderMap,
     Json(upd): Json<UpdateSettings>,
 ) -> Json<SettingsView> {
-    let mut token_changed = false;
-    let mut token_cleared = false;
-    let mut credentials_changed = false;
-    let mut password_error: Option<String> = None;
-    {
-        let mut cfg = state.config.write().await;
-        if let Some(tok) = upd.alldebrid_token {
-            let t = tok.trim().to_string();
-            if !t.is_empty() && t != cfg.alldebrid_token {
-                cfg.alldebrid_token = t;
-                token_changed = true;
-                token_cleared = false;
+    let alldebrid_token = if upd.clear_alldebrid_token == Some(true) {
+        Some(TokenUpdate::Clear)
+    } else {
+        upd.alldebrid_token.map(TokenUpdate::Set)
+    };
+    let patch = ConfigPatch {
+        alldebrid_token,
+        web_username: upd.web_username,
+        web_password: upd.web_password,
+        default_save_path: upd.default_save_path,
+        categories: upd
+            .categories
+            .map(|cats| cats.into_iter().map(|c| (c.name, c.save_path)).collect()),
+        max_concurrent_downloads: upd.max_concurrent_downloads,
+        download_parallelism: upd.download_parallelism,
+        ad_poll_interval_secs: upd.ad_poll_interval_secs,
+        allowed_extensions: upd.allowed_extensions,
+        exclude_samples: upd.exclude_samples,
+        add_paused_default: upd.add_paused_default,
+        auto_retry_unavailable: upd.auto_retry_unavailable,
+        auto_retry_interval_secs: upd.auto_retry_interval_secs,
+        listen_addr: upd.listen_addr,
+        listen_port: upd.listen_port,
+    };
+    match state.config.apply(patch).await {
+        Ok(changes) => {
+            if changes.credentials_changed {
+                let current = cookie_value(&headers, "SID");
+                state
+                    .sessions
+                    .revoke_other_sessions(current.as_deref())
+                    .await;
+                state.log(
+                    "INFO",
+                    "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
+                );
             }
-        }
-        if upd.clear_alldebrid_token == Some(true) && !cfg.alldebrid_token.is_empty() {
-            cfg.alldebrid_token.clear();
-            token_changed = true;
-            token_cleared = true;
-        }
-        if let Some(u) = upd.web_username {
-            let u = u.trim();
-            if !u.is_empty() && u != cfg.web_username {
-                cfg.web_username = u.to_string();
-                credentials_changed = true;
-            }
-        }
-        if let Some(p) = upd.web_password
-            && !p.is_empty()
-        {
-            match cfg.set_web_password(&p) {
-                Ok(()) => credentials_changed = true,
-                Err(e) => password_error = Some(e),
-            }
-        }
-        if let Some(sp) = upd.default_save_path
-            && !sp.trim().is_empty()
-        {
-            cfg.default_save_path = absolutize(sp.trim());
-        }
-        if let Some(cats) = upd.categories {
-            let mut map = std::collections::BTreeMap::new();
-            for c in cats {
-                let name = c.name.trim().to_string();
-                if name.is_empty() {
-                    continue;
+            match changes.token {
+                Some(TokenChange::Cleared) => {
+                    state.ad_account.clear_user();
+                    state.log("INFO", "Jeton API AllDebrid supprimé");
                 }
-                let sp = c.save_path.trim();
-                let save_path = if sp.is_empty() {
-                    String::new()
-                } else {
-                    absolutize(sp)
-                };
-                map.insert(name, CategoryConfig { save_path });
-            }
-            cfg.categories = map;
-        }
-        if let Some(m) = upd.max_concurrent_downloads {
-            cfg.max_concurrent_downloads = m.clamp(1, 20);
-        }
-        if let Some(p) = upd.download_parallelism {
-            cfg.download_parallelism = p.clamp(1, 8);
-        }
-        if let Some(i) = upd.ad_poll_interval_secs {
-            cfg.ad_poll_interval_secs = i.clamp(1, 60);
-        }
-        if let Some(exts) = upd.allowed_extensions {
-            cfg.allowed_extensions = normalize_extensions(&exts);
-        }
-        if let Some(b) = upd.exclude_samples {
-            cfg.exclude_samples = b;
-        }
-        if let Some(b) = upd.add_paused_default {
-            cfg.add_paused_default = b;
-        }
-        if let Some(b) = upd.auto_retry_unavailable {
-            cfg.auto_retry_unavailable = b;
-        }
-        if let Some(i) = upd.auto_retry_interval_secs {
-            cfg.auto_retry_interval_secs = i.clamp(60, 7 * 24 * 3600);
-        }
-        if let Some(a) = upd.listen_addr {
-            let a = a.trim();
-            if !a.is_empty() {
-                cfg.listen_addr = a.to_string();
+                Some(TokenChange::Updated) => {
+                    state.log("INFO", "Jeton API AllDebrid mis à jour");
+                    refresh_alldebrid_user(&state).await;
+                }
+                None => {}
             }
         }
-        if let Some(p) = upd.listen_port
-            && p > 0
-        {
-            cfg.listen_port = p;
-        }
-    }
-    state.save_config().await;
-    if let Some(err) = password_error {
-        state.log(
-            "ERROR",
-            format!("Hachage du mot de passe impossible : {err}"),
-        );
-    }
-    if credentials_changed {
-        let current = cookie_value(&headers, "SID");
-        state
-            .sessions
-            .revoke_other_sessions(current.as_deref())
-            .await;
-        state.log(
-            "INFO",
-            "Identifiants de connexion modifiés : les autres sessions ont été révoquées",
-        );
-    }
-    if token_changed {
-        if token_cleared {
-            state.ad_account.clear_user();
-            state.log("INFO", "Jeton API AllDebrid supprimé");
-        } else {
-            state.log("INFO", "Jeton API AllDebrid mis à jour");
-            refresh_alldebrid_user(&state).await;
-        }
+        Err(e) => state.log("ERROR", e.to_string()),
     }
     state.log("INFO", "Réglages mis à jour");
-    state.rid.fetch_add(1, Ordering::Relaxed);
+    // Les catégories font partie de `sync/maindata` : nouvelle révision.
+    state.torrents.touch();
     state.notify_worker();
     Json(build_settings(&state).await)
 }
@@ -496,7 +428,12 @@ pub async fn alldebrid_test(
     let using_current = provided.is_none();
     let token = match provided {
         Some(t) => t,
-        None => state.config.read().await.alldebrid_token.trim().to_string(),
+        None => {
+            state
+                .config
+                .read(|c| c.alldebrid_token.trim().to_string())
+                .await
+        }
     };
     if token.is_empty() {
         return Json(json!({"ok": false, "error": "Aucun jeton API AllDebrid fourni"}));
@@ -559,11 +496,13 @@ pub async fn pin_check(State(state): State<Arc<AppState>>) -> Response {
         Ok(res) => {
             if res.activated {
                 if let Some(key) = res.apikey.filter(|k| !k.trim().is_empty()) {
-                    {
-                        let mut cfg = state.config.write().await;
-                        cfg.alldebrid_token = key.trim().to_string();
+                    let patch = ConfigPatch {
+                        alldebrid_token: Some(TokenUpdate::Set(key)),
+                        ..Default::default()
+                    };
+                    if let Err(e) = state.config.apply(patch).await {
+                        state.log("ERROR", e.to_string());
                     }
-                    state.save_config().await;
                     state.ad_account.clear_pin();
                     state.log("INFO", "Compte AllDebrid lié via le code PIN");
                     refresh_alldebrid_user(&state).await;
@@ -716,7 +655,10 @@ pub async fn ui_add_direct(
     });
     let category = req.category.unwrap_or_default();
     let save_path = if let Some(subfolder) = req.subfolder.filter(|s| !s.trim().is_empty()) {
-        let base = state.config.read().await.resolve_save_path(&category, "");
+        let base = state
+            .config
+            .read(|c| c.resolve_save_path(&category, ""))
+            .await;
         match crate::config::safe_join(std::path::Path::new(&base), subfolder.trim()) {
             Some(path) => path.to_string_lossy().to_string(),
             None => {
@@ -887,7 +829,7 @@ mod tests {
         assert_eq!(v["overview"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             v["overview"]["default_save_path"],
-            app.state.config.read().await.default_save_path.as_str()
+            app.state.config.get().await.default_save_path.as_str()
         );
         assert!(v["overview"]["free_space"].as_u64().is_some());
         assert!(v["overview"]["total_space"].as_u64().is_some());
@@ -1150,12 +1092,12 @@ mod tests {
         assert_eq!(v["listen_addr"], "127.0.0.1");
         assert_eq!(v["listen_port"], 4000);
         {
-            let cfg = app.state.config.read().await;
+            let cfg = app.state.config.get().await;
             assert!(cfg.web_password.is_empty());
             assert!(cfg.verify_web_password(test_password()));
             assert_eq!(cfg.alldebrid_token, "new-token");
         }
-        let persisted = crate::config::Config::load(&app.state.config_path);
+        let persisted = crate::config::Config::load(&app.dir.child("config.json"));
         assert_eq!(persisted.alldebrid_token, "new-token");
         assert_eq!(persisted.listen_port, 4000);
         let logs = app.state.logs.lock().unwrap().clone();
@@ -1187,13 +1129,13 @@ mod tests {
         assert_eq!(v["listen_addr"], "127.0.0.1");
         assert_eq!(v["listen_port"], 4000);
         {
-            let cfg = app.state.config.read().await;
+            let cfg = app.state.config.get().await;
             assert!(cfg.alldebrid_token.is_empty());
             assert!(cfg.web_password.is_empty());
             assert!(cfg.verify_web_password("secret"));
             assert!(!cfg.verify_web_password(test_password()));
         }
-        let raw_config = std::fs::read_to_string(&app.state.config_path).unwrap();
+        let raw_config = std::fs::read_to_string(app.dir.child("config.json")).unwrap();
         assert!(!raw_config.contains("secret"));
         assert!(raw_config.contains("$argon2"));
     }
@@ -1314,7 +1256,7 @@ mod tests {
         assert!(app.state.ad_account.user_status().1.is_some());
 
         // Aucun jeton configuré
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let resp = send(
             &router,
             post_json("/api/ui/alldebrid/test", Some(&cookie), &json!({})),
@@ -1329,7 +1271,7 @@ mod tests {
     async fn pin_start_check_activation_and_errors() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let router = app.router();
         let cookie = app.session_cookie().await;
 
@@ -1358,7 +1300,7 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["activated"], false);
         assert_eq!(v["expires_in"], 500);
-        assert!(app.state.config.read().await.alldebrid_token.is_empty());
+        assert!(app.state.config.get().await.alldebrid_token.is_empty());
         assert!(app.state.ad_account.pending_pin().is_some());
 
         mock.with_inner(|s| s.pin_activated = true);
@@ -1372,9 +1314,9 @@ mod tests {
         assert_eq!(v["ok"], true);
         assert_eq!(v["activated"], true);
         assert_eq!(v["user"]["username"], "mockuser");
-        assert_eq!(app.state.config.read().await.alldebrid_token, "pin-api-key");
+        assert_eq!(app.state.config.get().await.alldebrid_token, "pin-api-key");
         assert!(app.state.ad_account.pending_pin().is_none());
-        let persisted = crate::config::Config::load(&app.state.config_path);
+        let persisted = crate::config::Config::load(&app.dir.child("config.json"));
         assert_eq!(persisted.alldebrid_token, "pin-api-key");
 
         // Plus de PIN en attente
@@ -1413,12 +1355,7 @@ mod tests {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
         let tv_dir = app.dir.child("tv").to_string_lossy().to_string();
-        app.state.config.write().await.categories.insert(
-            "tv".into(),
-            CategoryConfig {
-                save_path: tv_dir.clone(),
-            },
-        );
+        app.state.config.set_category("tv", &tv_dir).await.unwrap();
         let router = app.router();
         let cookie = app.session_cookie().await;
 

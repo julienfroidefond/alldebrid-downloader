@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { AdUser, Category, Notify, Settings } from "../types";
-import { copyText, fmtDuration, fmtNumber, postJson } from "../lib";
+import { copyText, fmtDuration, fmtNumber, postJson, useInterval } from "../lib";
 import { Icon } from "./Icon";
 import { Switch, Stepper, softSpring, spring } from "./ui";
 
@@ -297,6 +297,35 @@ function Extensions({ value, onChange }: { value: string[]; onChange: (v: string
 
 type Pin = { pin: string; user_url: string; expires_in: number; started: number };
 
+/**
+ * While `pin` is set, polls AllDebrid every 3 s (also when the tab is hidden: the
+ * code is validated on alldebrid.com, usually in another tab) and ticks a clock
+ * every second. Polling stops once `pin` is cleared: on activation or error
+ * (through `clear`), on cancel, or on unmount. Returns the seconds left.
+ */
+function usePinPolling(pin: Pin | null, clear: () => void, onToast: Notify, reload: () => void) {
+  const [now, setNow] = useState(Date.now());
+  useInterval(() => setNow(Date.now()), pin ? 1000 : null, { background: true });
+  useInterval(
+    async () => {
+      try {
+        const r = await postJson<{ ok: boolean; activated?: boolean; error?: string }>("/api/ui/alldebrid/pin/check", {});
+        if (r.activated) {
+          clear();
+          onToast("Compte AllDebrid lié");
+          reload();
+        }
+      } catch (e: any) {
+        clear();
+        onToast(e.message || "Code expiré", "error");
+      }
+    },
+    pin ? 3000 : null,
+    { background: true },
+  );
+  return pin ? Math.max(0, pin.expires_in - (now - pin.started) / 1000) : 0;
+}
+
 function Account({
   settings,
   onToast,
@@ -314,7 +343,6 @@ function Account({
   const [pin, setPin] = useState<Pin | null>(null);
   const [manual, setManual] = useState(false);
   const [token, setToken] = useState("");
-  const [now, setNow] = useState(Date.now());
   const user = settings.alldebrid_user;
   const linked = settings.alldebrid_token_set;
 
@@ -342,29 +370,7 @@ function Account({
     }
   }
 
-  useEffect(() => {
-    if (!pin) return;
-    const tick = window.setInterval(() => setNow(Date.now()), 1000);
-    const poll = window.setInterval(async () => {
-      try {
-        const r = await postJson<{ ok: boolean; activated?: boolean; error?: string }>("/api/ui/alldebrid/pin/check", {});
-        if (r.activated) {
-          setPin(null);
-          onToast("Compte AllDebrid lié");
-          reload();
-        }
-      } catch (e: any) {
-        setPin(null);
-        onToast(e.message || "Code expiré", "error");
-      }
-    }, 3000);
-    return () => {
-      clearInterval(tick);
-      clearInterval(poll);
-    };
-  }, [pin]);
-
-  const remaining = pin ? Math.max(0, pin.expires_in - (now - pin.started) / 1000) : 0;
+  const remaining = usePinPolling(pin, () => setPin(null), onToast, reload);
   const daysLeft = user?.premium_until ? Math.max(0, Math.ceil((user.premium_until - Date.now() / 1000) / 86400)) : null;
   const state = !linked ? "missing" : settings.alldebrid_user_error ? "error" : user ? (user.is_premium ? "ok" : "warn") : "idle";
 

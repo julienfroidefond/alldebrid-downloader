@@ -5,15 +5,16 @@ use argon2::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct CategoryConfig {
     pub save_path: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
     pub listen_addr: String,
@@ -36,6 +37,96 @@ pub struct Config {
     pub add_paused_default: bool,
     pub auto_retry_unavailable: bool,
     pub auto_retry_interval_secs: u64,
+}
+
+/// Bornes des réglages numériques : source unique pour l'UI web et l'API qBittorrent.
+pub const MAX_CONCURRENT_DOWNLOADS: RangeInclusive<usize> = 1..=20;
+pub const DOWNLOAD_PARALLELISM: RangeInclusive<usize> = 1..=8;
+pub const AD_POLL_INTERVAL_SECS: RangeInclusive<u64> = 1..=60;
+pub const AUTO_RETRY_INTERVAL_SECS: RangeInclusive<u64> = 60..=7 * 24 * 3600;
+pub const DEFAULT_LISTEN_PORT: u16 = 3000;
+
+/// Modification du jeton AllDebrid demandée par un appelant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenUpdate {
+    /// Nouveau jeton (ignoré s'il est vide après trim).
+    Set(String),
+    /// Suppression du jeton.
+    Clear,
+}
+
+/// Modification partielle de la configuration (champs absents = inchangés).
+/// Les valeurs sont brutes : `Config::apply_patch` les valide et les normalise.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigPatch {
+    pub alldebrid_token: Option<TokenUpdate>,
+    pub web_username: Option<String>,
+    /// Mot de passe en clair, haché lors de l'application.
+    pub web_password: Option<String>,
+    pub default_save_path: Option<String>,
+    /// Remplace l'ensemble des catégories : `(nom, chemin)`.
+    pub categories: Option<Vec<(String, String)>>,
+    pub max_concurrent_downloads: Option<usize>,
+    pub download_parallelism: Option<usize>,
+    pub ad_poll_interval_secs: Option<u64>,
+    pub allowed_extensions: Option<Vec<String>>,
+    pub exclude_samples: Option<bool>,
+    pub add_paused_default: Option<bool>,
+    pub auto_retry_unavailable: Option<bool>,
+    pub auto_retry_interval_secs: Option<u64>,
+    pub listen_addr: Option<String>,
+    pub listen_port: Option<u16>,
+}
+
+/// Changement effectif du jeton AllDebrid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenChange {
+    Updated,
+    Cleared,
+}
+
+/// Résumé des effets d'un patch, pour que les appelants décident des effets
+/// de bord (révocation de sessions, rafraîchissement du compte, journal…).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigChanges {
+    /// La configuration diffère de l'état précédent.
+    pub changed: bool,
+    /// Identifiant ou mot de passe web modifié.
+    pub credentials_changed: bool,
+    pub token: Option<TokenChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    PasswordHash(String),
+    Persist(String),
+    MissingCategory,
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::PasswordHash(e) => write!(f, "Hachage du mot de passe impossible : {e}"),
+            ConfigError::Persist(e) => write!(f, "Sauvegarde de la configuration impossible: {e}"),
+            ConfigError::MissingCategory => write!(f, "Missing category"),
+        }
+    }
+}
+
+/// Normalise une catégorie : nom trimé (vide = rejet), chemin vide conservé
+/// tel quel (= dossier par défaut/nom), sinon rendu absolu.
+pub fn normalize_category(name: &str, save_path: &str) -> Option<(String, CategoryConfig)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let sp = save_path.trim();
+    let save_path = if sp.is_empty() {
+        String::new()
+    } else {
+        absolutize(sp)
+    };
+    Some((name.to_string(), CategoryConfig { save_path }))
 }
 
 pub fn hash_password(password: &str) -> Result<String, String> {
@@ -127,7 +218,7 @@ impl Default for Config {
         Self {
             // Écoute locale par défaut : n'expose pas l'interface sur le réseau sans action explicite.
             listen_addr: "127.0.0.1".to_string(),
-            listen_port: 3000,
+            listen_port: DEFAULT_LISTEN_PORT,
             web_username: "admin".to_string(),
             web_password_hash: String::new(),
             web_password: String::new(),
@@ -216,22 +307,149 @@ impl Config {
             cfg.web_password_hash = hash_password(&initial).unwrap_or_default();
         }
         cfg.web_password.clear();
-        if cfg.default_save_path.trim().is_empty() {
-            cfg.default_save_path = default_download_dir().to_string_lossy().to_string();
+        cfg.normalize();
+        cfg
+    }
+
+    /// Applique les invariants de la configuration (bornes, chemins absolus,
+    /// catégories et extensions normalisées). Idempotent : appelé au chargement
+    /// et après chaque modification, de sorte que les lecteurs n'aient jamais à
+    /// re-valider les valeurs.
+    pub fn normalize(&mut self) {
+        if self.default_save_path.trim().is_empty() {
+            self.default_save_path = default_download_dir().to_string_lossy().to_string();
         }
-        cfg.default_save_path = absolutize(&cfg.default_save_path);
-        for cat in cfg.categories.values_mut() {
-            if !cat.save_path.trim().is_empty() {
-                cat.save_path = absolutize(&cat.save_path);
+        self.default_save_path = absolutize(self.default_save_path.trim());
+        self.categories = std::mem::take(&mut self.categories)
+            .into_iter()
+            .filter_map(|(name, cat)| normalize_category(&name, &cat.save_path))
+            .collect();
+        self.allowed_extensions = normalize_extensions(&self.allowed_extensions);
+        self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(
+            *MAX_CONCURRENT_DOWNLOADS.start(),
+            *MAX_CONCURRENT_DOWNLOADS.end(),
+        );
+        self.download_parallelism = self
+            .download_parallelism
+            .clamp(*DOWNLOAD_PARALLELISM.start(), *DOWNLOAD_PARALLELISM.end());
+        self.ad_poll_interval_secs = self
+            .ad_poll_interval_secs
+            .clamp(*AD_POLL_INTERVAL_SECS.start(), *AD_POLL_INTERVAL_SECS.end());
+        self.auto_retry_interval_secs = self.auto_retry_interval_secs.clamp(
+            *AUTO_RETRY_INTERVAL_SECS.start(),
+            *AUTO_RETRY_INTERVAL_SECS.end(),
+        );
+        if self.listen_port == 0 {
+            self.listen_port = DEFAULT_LISTEN_PORT;
+        }
+    }
+
+    /// Applique un patch partiel puis renormalise. Atomique : en cas d'erreur
+    /// (hachage du mot de passe), la configuration n'est pas modifiée.
+    ///
+    /// Les valeurs vides (jeton, utilisateur, mot de passe, chemin, adresse,
+    /// port nul) sont ignorées, comme le faisaient les deux API HTTP.
+    pub fn apply_patch(&mut self, patch: ConfigPatch) -> Result<ConfigChanges, ConfigError> {
+        // Hachage d'abord : c'est la seule étape faillible.
+        let password_hash = match patch.web_password.as_deref() {
+            Some(p) if !p.is_empty() => Some(hash_password(p).map_err(ConfigError::PasswordHash)?),
+            _ => None,
+        };
+        let before = self.clone();
+        let mut changes = ConfigChanges::default();
+
+        match patch.alldebrid_token {
+            Some(TokenUpdate::Set(tok)) => {
+                let t = tok.trim();
+                if !t.is_empty() && t != self.alldebrid_token {
+                    self.alldebrid_token = t.to_string();
+                    changes.token = Some(TokenChange::Updated);
+                }
+            }
+            Some(TokenUpdate::Clear) if !self.alldebrid_token.is_empty() => {
+                self.alldebrid_token.clear();
+                changes.token = Some(TokenChange::Cleared);
+            }
+            Some(TokenUpdate::Clear) | None => {}
+        }
+        if let Some(u) = patch.web_username {
+            let u = u.trim();
+            if !u.is_empty() && u != self.web_username {
+                self.web_username = u.to_string();
+                changes.credentials_changed = true;
             }
         }
-        cfg.max_concurrent_downloads = cfg.max_concurrent_downloads.clamp(1, 20);
-        cfg.download_parallelism = cfg.download_parallelism.clamp(1, 8);
-        cfg.ad_poll_interval_secs = cfg.ad_poll_interval_secs.clamp(1, 60);
-        if cfg.listen_port == 0 {
-            cfg.listen_port = 3000;
+        if let Some(hash) = password_hash {
+            self.web_password_hash = hash;
+            self.web_password.clear();
+            changes.credentials_changed = true;
         }
-        cfg
+        if let Some(sp) = patch.default_save_path
+            && !sp.trim().is_empty()
+        {
+            self.default_save_path = sp.trim().to_string();
+        }
+        if let Some(cats) = patch.categories {
+            self.categories = cats
+                .iter()
+                .filter_map(|(name, path)| normalize_category(name, path))
+                .collect();
+        }
+        if let Some(m) = patch.max_concurrent_downloads {
+            self.max_concurrent_downloads = m;
+        }
+        if let Some(p) = patch.download_parallelism {
+            self.download_parallelism = p;
+        }
+        if let Some(i) = patch.ad_poll_interval_secs {
+            self.ad_poll_interval_secs = i;
+        }
+        if let Some(exts) = patch.allowed_extensions {
+            self.allowed_extensions = exts;
+        }
+        if let Some(b) = patch.exclude_samples {
+            self.exclude_samples = b;
+        }
+        if let Some(b) = patch.add_paused_default {
+            self.add_paused_default = b;
+        }
+        if let Some(b) = patch.auto_retry_unavailable {
+            self.auto_retry_unavailable = b;
+        }
+        if let Some(i) = patch.auto_retry_interval_secs {
+            self.auto_retry_interval_secs = i;
+        }
+        if let Some(a) = patch.listen_addr {
+            let a = a.trim();
+            if !a.is_empty() {
+                self.listen_addr = a.to_string();
+            }
+        }
+        if let Some(p) = patch.listen_port
+            && p > 0
+        {
+            self.listen_port = p;
+        }
+        self.normalize();
+        changes.changed = *self != before;
+        Ok(changes)
+    }
+
+    /// Crée ou remplace une catégorie (nom et chemin normalisés).
+    pub fn set_category(&mut self, name: &str, save_path: &str) -> Result<String, ConfigError> {
+        let (name, cat) =
+            normalize_category(name, save_path).ok_or(ConfigError::MissingCategory)?;
+        self.categories.insert(name.clone(), cat);
+        Ok(name)
+    }
+
+    /// Supprime les catégories nommées ; retourne `true` si au moins une existait.
+    pub fn remove_categories(&mut self, names: &[String]) -> bool {
+        let mut removed = false;
+        for n in names {
+            removed |= self.categories.remove(n.trim()).is_some();
+        }
+        removed
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -435,7 +653,7 @@ mod config_more_tests {
         assert_eq!(cfg.max_concurrent_downloads, 20);
         assert_eq!(cfg.download_parallelism, 1);
         assert_eq!(cfg.ad_poll_interval_secs, 1);
-        assert_eq!(cfg.auto_retry_interval_secs, 1);
+        assert_eq!(cfg.auto_retry_interval_secs, 60);
         assert!(cfg.categories["tv"].save_path.starts_with('/'));
         assert!(cfg.categories["tv"].save_path.ends_with("relative/tv"));
         assert_eq!(cfg.categories["empty"].save_path, "");
@@ -645,6 +863,189 @@ mod config_more_tests {
         assert!(cfg.has_web_password());
         assert!(cfg.verify_web_password("legacy"));
         assert!(!cfg.verify_web_password("other"));
+    }
+
+    #[test]
+    fn normalize_enforces_bounds_paths_categories_and_extensions() {
+        let mut cfg = Config::default();
+        cfg.default_save_path = "  ".into();
+        cfg.max_concurrent_downloads = 0;
+        cfg.download_parallelism = 99;
+        cfg.ad_poll_interval_secs = 500;
+        cfg.auto_retry_interval_secs = 10;
+        cfg.listen_port = 0;
+        cfg.allowed_extensions = vec![".MKV, mp4".into(), "mkv".into()];
+        cfg.categories.insert(
+            " tv ".into(),
+            CategoryConfig {
+                save_path: "rel/tv/../series".into(),
+            },
+        );
+        cfg.categories.insert(
+            "  ".into(),
+            CategoryConfig {
+                save_path: "/x".into(),
+            },
+        );
+        cfg.categories.insert(
+            "blank".into(),
+            CategoryConfig {
+                save_path: "   ".into(),
+            },
+        );
+        cfg.normalize();
+        assert_eq!(cfg.max_concurrent_downloads, 1);
+        assert_eq!(cfg.download_parallelism, 8);
+        assert_eq!(cfg.ad_poll_interval_secs, 60);
+        assert_eq!(cfg.auto_retry_interval_secs, 60);
+        assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
+        assert!(cfg.default_save_path.starts_with('/'));
+        assert!(cfg.default_save_path.ends_with("downloads"));
+        assert_eq!(cfg.allowed_extensions, vec!["mkv", "mp4"]);
+        assert_eq!(cfg.categories.len(), 2);
+        assert!(cfg.categories["tv"].save_path.ends_with("rel/series"));
+        assert_eq!(cfg.categories["blank"].save_path, "");
+
+        // Idempotent.
+        let once = cfg.clone();
+        cfg.normalize();
+        assert_eq!(cfg, once);
+
+        cfg.auto_retry_interval_secs = u64::MAX;
+        cfg.normalize();
+        assert_eq!(cfg.auto_retry_interval_secs, 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn apply_patch_validates_normalizes_and_reports_changes() {
+        let mut cfg = Config::default();
+        cfg.alldebrid_token = "old".into();
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                alldebrid_token: Some(TokenUpdate::Set("  new  ".into())),
+                web_username: Some("  ".into()),
+                default_save_path: Some(" /data/dl ".into()),
+                categories: Some(vec![
+                    (" tv ".into(), "/series".into()),
+                    ("".into(), "/ignored".into()),
+                    ("movies".into(), " ".into()),
+                ]),
+                max_concurrent_downloads: Some(999),
+                download_parallelism: Some(0),
+                ad_poll_interval_secs: Some(0),
+                auto_retry_interval_secs: Some(1),
+                allowed_extensions: Some(vec![".SRT".into()]),
+                listen_addr: Some("  ".into()),
+                listen_port: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(changes.changed);
+        assert!(!changes.credentials_changed);
+        assert_eq!(changes.token, Some(TokenChange::Updated));
+        assert_eq!(cfg.alldebrid_token, "new");
+        assert_eq!(cfg.web_username, "admin");
+        assert_eq!(cfg.default_save_path, "/data/dl");
+        assert_eq!(cfg.categories.len(), 2);
+        assert_eq!(cfg.categories["tv"].save_path, "/series");
+        assert_eq!(cfg.categories["movies"].save_path, "");
+        assert_eq!(cfg.max_concurrent_downloads, 20);
+        assert_eq!(cfg.download_parallelism, 1);
+        assert_eq!(cfg.ad_poll_interval_secs, 1);
+        assert_eq!(cfg.auto_retry_interval_secs, 60);
+        assert_eq!(cfg.allowed_extensions, vec!["srt"]);
+        assert_eq!(cfg.listen_addr, "127.0.0.1");
+        assert_eq!(cfg.listen_port, 3000);
+
+        // Même jeton, patch vide : aucun changement.
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                alldebrid_token: Some(TokenUpdate::Set("new".into())),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changes, ConfigChanges::default());
+
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                alldebrid_token: Some(TokenUpdate::Clear),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changes.token, Some(TokenChange::Cleared));
+        assert!(cfg.alldebrid_token.is_empty());
+        // Effacer un jeton déjà vide n'est pas un changement.
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                alldebrid_token: Some(TokenUpdate::Clear),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changes.token, None);
+        assert!(!changes.changed);
+    }
+
+    #[test]
+    fn apply_patch_credentials_are_hashed_and_flagged() {
+        let mut cfg = Config::default();
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                web_username: Some(" boss ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(changes.credentials_changed);
+        assert_eq!(cfg.web_username, "boss");
+
+        // Mot de passe vide ignoré.
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                web_password: Some(String::new()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!changes.credentials_changed);
+        assert!(!cfg.has_web_password());
+
+        let password = crate::test_support::test_password();
+        let changes = cfg
+            .apply_patch(ConfigPatch {
+                web_password: Some(password.to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(changes.credentials_changed && changes.changed);
+        assert!(cfg.web_password_hash.starts_with("$argon2"));
+        assert!(cfg.verify_web_password(password));
+    }
+
+    #[test]
+    fn set_and_remove_categories() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.set_category("  ", "/x"),
+            Err(ConfigError::MissingCategory)
+        );
+        assert_eq!(cfg.set_category(" tv ", "rel").unwrap(), "tv");
+        assert!(cfg.categories["tv"].save_path.starts_with('/'));
+        assert_eq!(cfg.set_category("tv", "").unwrap(), "tv");
+        assert_eq!(cfg.categories["tv"].save_path, "");
+        assert!(!cfg.remove_categories(&["absent".into()]));
+        assert!(cfg.remove_categories(&["tv".into(), "absent".into()]));
+        assert!(cfg.categories.is_empty());
+    }
+
+    #[test]
+    fn config_error_messages_are_stable() {
+        assert_eq!(
+            ConfigError::PasswordHash("x".into()).to_string(),
+            "Hachage du mot de passe impossible : x"
+        );
+        assert_eq!(
+            ConfigError::Persist("y".into()).to_string(),
+            "Sauvegarde de la configuration impossible: y"
+        );
+        assert_eq!(ConfigError::MissingCategory.to_string(), "Missing category");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Outils de test partagés : dossier temporaire, faux serveur AllDebrid et
 //! petites aides pour interroger le routeur axum.
 
-use crate::config::Config;
+use crate::config::{Config, ConfigPatch, TokenUpdate};
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{Path as AxPath, Query, State};
@@ -822,6 +822,24 @@ impl TestApp {
         let token = self.state.sessions.create_session().await;
         format!("SID={token}")
     }
+}
+
+/// Modifie la configuration d'un état de test via le store (validation et
+/// persistance comprises).
+pub async fn patch_config(state: &AppState, patch: ConfigPatch) {
+    state.config.apply(patch).await.unwrap();
+}
+
+/// Supprime le jeton AllDebrid de la configuration de test.
+pub async fn clear_ad_token(state: &AppState) {
+    patch_config(
+        state,
+        ConfigPatch {
+            alldebrid_token: Some(TokenUpdate::Clear),
+            ..Default::default()
+        },
+    )
+    .await;
 }
 
 pub async fn send(app: &Router, req: Request<axum::body::Body>) -> Response {

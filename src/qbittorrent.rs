@@ -1,5 +1,5 @@
 use crate::auth::cookie_value;
-use crate::config::{CategoryConfig, absolutize, constant_time_eq};
+use crate::config::{ConfigError, ConfigPatch, constant_time_eq};
 use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::AppState;
@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 const APP_VERSION: &str = "v4.6.7";
 const WEBAPI_VERSION: &str = "2.9.3";
@@ -195,12 +194,14 @@ pub async fn login(
         return resp;
     }
 
-    let valid = {
-        let cfg = state.config.read().await;
-        let user_ok = constant_time_eq(&username, &cfg.web_username);
-        let pass_ok = cfg.verify_web_password(&password);
-        user_ok && pass_ok
-    };
+    let valid = state
+        .config
+        .read(|cfg| {
+            let user_ok = constant_time_eq(&username, &cfg.web_username);
+            let pass_ok = cfg.verify_web_password(&password);
+            user_ok && pass_ok
+        })
+        .await;
     if !valid {
         state.sessions.record_login_failure(&throttle_key);
         state.log(
@@ -275,7 +276,7 @@ pub async fn build_info() -> Json<Value> {
 }
 
 pub async fn preferences(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let now_ts = now();
     Json(json!({
         "save_path": cfg.default_save_path,
@@ -342,33 +343,30 @@ pub async fn set_preferences(
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return (StatusCode::BAD_REQUEST, "Invalid json").into_response();
     };
-    let mut changed = false;
-    {
-        let mut cfg = state.config.write().await;
-        if let Some(sp) = v.get("save_path").and_then(|x| x.as_str())
-            && !sp.trim().is_empty()
-        {
-            cfg.default_save_path = absolutize(sp);
-            changed = true;
+    let patch = ConfigPatch {
+        default_save_path: v
+            .get("save_path")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        max_concurrent_downloads: v
+            .get("max_active_downloads")
+            .and_then(|x| x.as_u64())
+            .map(|m| m as usize),
+        add_paused_default: v.get("start_paused").and_then(|x| x.as_bool()),
+        web_username: v
+            .get("web_ui_username")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    let changed = match state.config.apply(patch).await {
+        Ok(changes) => changes.changed,
+        Err(e) => {
+            state.log("ERROR", e.to_string());
+            false
         }
-        if let Some(m) = v.get("max_active_downloads").and_then(|x| x.as_u64()) {
-            cfg.max_concurrent_downloads = (m as usize).clamp(1, 20);
-            changed = true;
-        }
-        if let Some(p) = v.get("start_paused").and_then(|x| x.as_bool()) {
-            cfg.add_paused_default = p;
-            changed = true;
-        }
-        if let Some(u) = v.get("web_ui_username").and_then(|x| x.as_str())
-            && !u.trim().is_empty()
-            && u != cfg.web_username
-        {
-            cfg.web_username = u.trim().to_string();
-            changed = true;
-        }
-    }
+    };
     if changed {
-        state.save_config().await;
         state.log("INFO", "Préférences mises à jour via l'API qBittorrent");
         state.notify_worker();
     }
@@ -805,7 +803,7 @@ pub async fn torrents_trackers(
 // ---------------------------------------------------------------------------
 
 pub async fn categories(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let mut map = serde_json::Map::new();
     for (name, cat) in &cfg.categories {
         map.insert(
@@ -825,28 +823,18 @@ pub async fn create_category(
     State(state): State<Arc<AppState>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let name = form
-        .get("category")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+    let name = form.get("category").map(String::as_str).unwrap_or_default();
+    let save_path = form.get("savePath").map(String::as_str).unwrap_or_default();
+    match state.config.set_category(name, save_path).await {
+        Ok(name) => {
+            state.torrents.touch();
+            state.log("INFO", format!("Catégorie créée : {name}"));
+        }
+        Err(ConfigError::MissingCategory) => {
+            return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+        }
+        Err(e) => state.log("ERROR", e.to_string()),
     }
-    let save_path = form.get("savePath").cloned().unwrap_or_default();
-    let save_path = if save_path.trim().is_empty() {
-        String::new()
-    } else {
-        absolutize(&save_path)
-    };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.categories
-            .insert(name.clone(), CategoryConfig { save_path });
-    }
-    state.save_config().await;
-    state.log("INFO", format!("Catégorie créée : {name}"));
     ok_text("Ok.")
 }
 
@@ -854,28 +842,18 @@ pub async fn edit_category(
     State(state): State<Arc<AppState>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
-    let name = form
-        .get("category")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+    let name = form.get("category").map(String::as_str).unwrap_or_default();
+    let save_path = form.get("savePath").map(String::as_str).unwrap_or_default();
+    match state.config.set_category(name, save_path).await {
+        Ok(name) => {
+            state.torrents.touch();
+            state.log("INFO", format!("Catégorie modifiée : {name}"));
+        }
+        Err(ConfigError::MissingCategory) => {
+            return (StatusCode::BAD_REQUEST, "Missing category").into_response();
+        }
+        Err(e) => state.log("ERROR", e.to_string()),
     }
-    let save_path = form.get("savePath").cloned().unwrap_or_default();
-    let save_path = if save_path.trim().is_empty() {
-        String::new()
-    } else {
-        absolutize(&save_path)
-    };
-    {
-        let mut cfg = state.config.write().await;
-        cfg.categories
-            .insert(name.clone(), CategoryConfig { save_path });
-    }
-    state.save_config().await;
-    state.log("INFO", format!("Catégorie modifiée : {name}"));
     ok_text("Ok.")
 }
 
@@ -889,14 +867,10 @@ pub async fn remove_categories(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    {
-        let mut cfg = state.config.write().await;
-        for n in &names {
-            cfg.categories.remove(n);
-        }
-    }
-    state.save_config().await;
-    if !names.is_empty() {
+    if let Err(e) = state.config.remove_categories(&names).await {
+        state.log("ERROR", e.to_string());
+    } else if !names.is_empty() {
+        state.torrents.touch();
         state.log(
             "INFO",
             format!("Catégorie(s) supprimée(s) : {}", names.join(", ")),
@@ -946,15 +920,17 @@ pub async fn sync_maindata(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    // Révision lue avant l'instantané : une mutation concurrente donnera au
+    // plus une réponse complète de trop, jamais un changement manqué.
+    let cur = state.torrents.revision();
     let torrents = state.torrents.list().await;
-    let cur = state.rid.load(Ordering::Relaxed);
     if let Some(rid) = q.get("rid").and_then(|s| s.parse::<u64>().ok())
         && rid == cur
         && rid != 0
     {
         return Json(json!({"rid": cur}));
     }
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let mut torrents_map = serde_json::Map::new();
     for t in &torrents {
         torrents_map.insert(t.hash.clone(), torrent_to_qbit(t));
@@ -1133,7 +1109,7 @@ mod tests {
         let prefs = body_json(resp).await;
         assert_eq!(
             prefs["save_path"],
-            app.state.config.read().await.default_save_path.as_str()
+            app.state.config.get().await.default_save_path.as_str()
         );
         assert_eq!(prefs["max_active_downloads"], 2);
         assert_eq!(prefs["start_paused"], false);
@@ -1162,7 +1138,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_text(resp).await, "Ok.");
         {
-            let cfg = app.state.config.read().await;
+            let cfg = app.state.config.get().await;
             assert_eq!(cfg.max_concurrent_downloads, 7);
             assert!(cfg.add_paused_default);
             assert_eq!(cfg.web_username, "boss");
@@ -1910,7 +1886,7 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
         assert_eq!(
-            app.state.config.read().await.categories["tv"].save_path,
+            app.state.config.get().await.categories["tv"].save_path,
             new_path
         );
 
@@ -1935,10 +1911,10 @@ mod tests {
         )
         .await;
         assert_eq!(body_text(resp).await, "Ok.");
-        assert!(app.state.config.read().await.categories.is_empty());
+        assert!(app.state.config.get().await.categories.is_empty());
 
         // La configuration a bien été sauvegardée sur disque.
-        let loaded = crate::config::Config::load(&app.state.config_path);
+        let loaded = crate::config::Config::load(&app.dir.child("config.json"));
         assert!(loaded.categories.is_empty());
     }
 
@@ -1974,10 +1950,10 @@ mod tests {
         assert_eq!(info["connection_status"], "connected");
         assert_eq!(info["queueing"], true);
 
-        app.state.rid.store(5, Ordering::Relaxed);
+        let rid = app.state.torrents.revision();
         let resp = send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await;
         let sync = body_json(resp).await;
-        assert_eq!(sync["rid"], 5);
+        assert_eq!(sync["rid"], rid);
         assert_eq!(sync["full_update"], true);
         assert_eq!(sync["torrents"]["1".repeat(40).as_str()]["name"], "one");
         assert_eq!(sync["torrents"].as_object().unwrap().len(), 3);
@@ -1988,21 +1964,94 @@ mod tests {
         // rid identique : réponse légère sans full_update.
         let resp = send(
             &router,
-            get_req("/api/v2/sync/maindata?rid=5", Some(&cookie)),
+            get_req(&format!("/api/v2/sync/maindata?rid={rid}"), Some(&cookie)),
         )
         .await;
         let sync = body_json(resp).await;
-        assert_eq!(sync["rid"], 5);
+        assert_eq!(sync["rid"], rid);
         assert!(sync.get("full_update").is_none());
 
         // rid différent : mise à jour complète.
         let resp = send(
             &router,
-            get_req("/api/v2/sync/maindata?rid=4", Some(&cookie)),
+            get_req(
+                &format!("/api/v2/sync/maindata?rid={}", rid - 1),
+                Some(&cookie),
+            ),
         )
         .await;
         let sync = body_json(resp).await;
         assert_eq!(sync["full_update"], true);
+    }
+
+    /// Non-régression : la progression d'un téléchargement (mutation déférée,
+    /// sans action utilisateur) doit changer le `rid` de `sync/maindata`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_maindata_reports_download_progress_and_category_changes() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let hash = "7".repeat(40);
+        let mut t = torrent(&hash, "seven");
+        t.state = TorrentState::Downloading;
+        t.files = vec![file("a.mkv", 1000, 0, FileStatus::Downloading, true)];
+        insert(&app, t).await;
+
+        let maindata = |rid: u64| {
+            let router = router.clone();
+            let cookie = cookie.clone();
+            async move {
+                let uri = format!("/api/v2/sync/maindata?rid={rid}");
+                body_json(send(&router, get_req(&uri, Some(&cookie))).await).await
+            }
+        };
+        let rid = body_json(send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await)
+            .await["rid"]
+            .as_u64()
+            .unwrap();
+        assert!(maindata(rid).await.get("torrents").is_none());
+
+        // Progression d'un fichier, comme le fait la tâche de téléchargement.
+        let h = app.state.torrents.handle(&hash).await.unwrap();
+        app.state
+            .torrents
+            .update_deferred(&h, |t| t.record_file_progress(0, 400))
+            .await
+            .unwrap();
+        let sync = maindata(rid).await;
+        let new_rid = sync["rid"].as_u64().unwrap();
+        assert_ne!(new_rid, rid);
+        assert_eq!(sync["full_update"], true);
+        assert_eq!(sync["torrents"][hash.as_str()]["downloaded"], 400);
+
+        // Vitesses recalculées par le gestionnaire (`update_all`).
+        app.state
+            .torrents
+            .update_all(|t| {
+                t.dlspeed = 123;
+                true
+            })
+            .await;
+        let sync = maindata(new_rid).await;
+        assert_eq!(sync["torrents"][hash.as_str()]["dlspeed"], 123);
+        let rid = sync["rid"].as_u64().unwrap();
+
+        // Catégorie créée : présente dans la réponse, donc nouvelle révision.
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/createCategory",
+                Some(&cookie),
+                &[("category", "docs"), ("savePath", "/downloads/docs")],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sync = maindata(rid).await;
+        assert_ne!(sync["rid"].as_u64().unwrap(), rid);
+        assert!(sync["categories"]["docs"].is_object());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,7 +6,6 @@ use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
 #[derive(Clone, Default)]
@@ -99,7 +98,7 @@ pub async fn add_magnet(
 ) -> Result<String, String> {
     let (magnet, parsed) =
         normalize_magnet(raw_magnet).ok_or_else(|| "Lien magnet invalide".to_string())?;
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
 
     // Doublon : on renvoie le hash existant sauf si l'ancien est en erreur.
     if let Some(existing) = state.torrents.get(&parsed.hash).await {
@@ -107,10 +106,7 @@ pub async fn add_magnet(
             return Ok(parsed.hash.clone());
         }
         if let Some(old) = state.torrents.remove(&parsed.hash).await {
-            let mut controls = state.controls.lock().unwrap();
-            if let Some(c) = controls.remove(&old.hash) {
-                c.cancel.cancel();
-            }
+            state.downloads.cancel(&old.hash);
         }
     }
 
@@ -133,7 +129,6 @@ pub async fn add_magnet(
     }
 
     let handle = state.torrents.insert(t).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     state.log(
         "INFO",
         format!(
@@ -160,7 +155,6 @@ pub async fn add_magnet(
                 return Ok(uploaded.hash.to_lowercase());
             };
             let id = uploaded.id;
-            state.rid.fetch_add(1, Ordering::Relaxed);
             state.log(
                 "INFO",
                 format!(
@@ -172,7 +166,6 @@ pub async fn add_magnet(
                     }
                 ),
             );
-            state.notify_worker();
             Ok(hash)
         }
         Err(e) => {
@@ -203,7 +196,7 @@ pub async fn add_torrent_file(
     bytes: Vec<u8>,
     opts: AddOptions,
 ) -> Result<String, String> {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
         return Err("Clé API AllDebrid non configurée".to_string());
@@ -249,7 +242,6 @@ pub async fn add_torrent_file(
         t.name = safe_filename;
     }
     state.torrents.insert(t).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     state.log(
         "INFO",
         format!(
@@ -257,7 +249,6 @@ pub async fn add_torrent_file(
             uploaded.name, uploaded.id
         ),
     );
-    state.notify_worker();
     Ok(hash)
 }
 
@@ -275,7 +266,7 @@ pub async fn add_any(
     }
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+        let allow_private = state.private_url_fetch_allowed();
         let (filename, bytes) = fetch_torrent_url(s, allow_private).await?;
         return add_torrent_file(state, &filename, bytes, opts).await;
     }
@@ -306,13 +297,18 @@ pub async fn add_direct(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL contenant des identifiants refusée".to_string());
     }
-    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    let allow_private = state.private_url_fetch_allowed();
     resolve_public_target(&parsed, allow_private).await?;
     let link_via = match via {
         "direct" | "alldebrid" => via,
         _ => return Err("Mode de lien invalide".to_string()),
     };
-    if link_via == "alldebrid" && state.config.read().await.alldebrid_token.trim().is_empty() {
+    if link_via == "alldebrid"
+        && state
+            .config
+            .read(|c| c.alldebrid_token.trim().is_empty())
+            .await
+    {
         return Err("Clé API AllDebrid non configurée".to_string());
     }
     let hash = format!(
@@ -321,7 +317,7 @@ pub async fn add_direct(
         uuid::Uuid::new_v4().simple()
     )[..40]
         .to_string();
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let category = opts.category.trim().to_string();
     let save_path = cfg.resolve_save_path(&category, &opts.save_path);
     let clean_name = sanitize_component(filename.trim());
@@ -394,10 +390,8 @@ pub async fn add_direct(
         ..Default::default()
     };
     state.torrents.insert(torrent).await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
     let host = parsed.host_str().unwrap_or("hôte inconnu");
     state.log("INFO", format!("Lien direct ajouté vers {host}"));
-    state.notify_worker();
     Ok(hash)
 }
 
@@ -440,14 +434,10 @@ async fn delete_torrent_files(t: &Torrent) {
 pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_files: bool) {
     let targets = resolve_hashes(state, hashes).await;
     let removed = state.torrents.remove_many(&targets).await;
-    let token = state.config.read().await.alldebrid_token.clone();
+    let removed_hashes: Vec<String> = removed.iter().map(|t| t.hash.clone()).collect();
+    state.downloads.cancel_many(&removed_hashes);
+    let token = state.config.read(|c| c.alldebrid_token.clone()).await;
     for t in removed {
-        {
-            let mut controls = state.controls.lock().unwrap();
-            if let Some(c) = controls.remove(&t.hash) {
-                c.cancel.cancel();
-            }
-        }
         if let Some(id) = t.alldebrid_id
             && !token.is_empty()
         {
@@ -479,8 +469,6 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
             ),
         );
     }
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    state.notify_worker();
 }
 
 /// Hashes visés par une opération groupée (`all` désigne tous les torrents).
@@ -496,55 +484,29 @@ async fn resolve_hashes(state: &Arc<AppState>, hashes: &[String]) -> Vec<String>
     }
 }
 
-/// Applique une transition à chaque torrent visé ; une seule écriture finale.
-async fn update_each(
-    state: &Arc<AppState>,
-    hashes: &[String],
-    mut f: impl FnMut(&mut Torrent) -> bool,
-) -> bool {
-    let mut changed = false;
-    for hash in hashes {
-        if let Some(h) = state.torrents.handle(hash).await {
-            changed |= state.torrents.update_deferred(&h, &mut f).await == Some(true);
-        }
-    }
-    state.torrents.flush().await;
-    changed
-}
-
 pub async fn set_category(state: &Arc<AppState>, hashes: &[String], category: &str) {
-    update_each(state, hashes, |t| {
-        t.category = category.to_string();
-        true
-    })
-    .await;
-    state.rid.fetch_add(1, Ordering::Relaxed);
-    state.notify_worker();
+    state
+        .torrents
+        .update_many(hashes, |t| {
+            t.category = category.to_string();
+            true
+        })
+        .await;
 }
 
 pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {
     let list = resolve_hashes(state, hashes).await;
-    {
-        let controls = state.controls.lock().unwrap();
-        for hash in &list {
-            if let Some(c) = controls.get(hash) {
-                c.cancel.cancel();
-            }
-        }
-    }
-    if update_each(state, &list, Torrent::pause).await {
-        state.rid.fetch_add(1, Ordering::Relaxed);
+    // La tâche interrompue libère elle-même son créneau en se terminant.
+    state.downloads.interrupt_many(&list);
+    if state.torrents.update_many(&list, Torrent::pause).await {
         state.log("INFO", "Torrent(s) mis en pause");
-        state.notify_worker();
     }
 }
 
 pub async fn resume_torrents(state: &Arc<AppState>, hashes: &[String]) {
     let list = resolve_hashes(state, hashes).await;
-    if update_each(state, &list, Torrent::resume).await {
-        state.rid.fetch_add(1, Ordering::Relaxed);
+    if state.torrents.update_many(&list, Torrent::resume).await {
         state.log("INFO", "Torrent(s) repris");
-        state.notify_worker();
     }
 }
 
@@ -568,7 +530,6 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
             "INFO",
             format!("Nouvelle tentative de téléchargement : {}", t.name),
         );
-        state.notify_worker();
         return Ok(());
     }
 
@@ -577,11 +538,13 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
             .torrents
             .update(&handle, Torrent::retry_file_listing)
             .await;
-        state.notify_worker();
         return Ok(());
     }
 
-    let token = state.config.read().await.alldebrid_token.trim().to_string();
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
     if token.is_empty() {
         return Err("Clé API AllDebrid non configurée".to_string());
     }
@@ -606,7 +569,6 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
                 "INFO",
                 format!("Relance du magnet sur AllDebrid : {}", t.name),
             );
-            state.notify_worker();
             return Ok(());
         }
         state.log(
@@ -636,11 +598,9 @@ pub async fn retry_torrent(state: &Arc<AppState>, raw_hash: &str) -> Result<(), 
 mod ops_more_tests {
     use super::*;
     use crate::model::Torrent;
-    use crate::state::DownloadControl;
     use crate::test_support::{MockAd, TestApp};
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     fn opts() -> AddOptions {
         AddOptions::default()
@@ -734,7 +694,7 @@ mod ops_more_tests {
         let magnet = format!("magnet:?xt=urn:btih:{}&dn=err-add", "3".repeat(40));
 
         // Jeton manquant : l'entrée est créée en erreur pour l'interface.
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let err = add_magnet(&app.state, &magnet, opts()).await.unwrap_err();
         assert!(err.contains("Clé API AllDebrid non configurée"));
         let t = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
@@ -744,7 +704,14 @@ mod ops_more_tests {
         assert_eq!(mock.with_inner(|s| s.upload_count), 0);
 
         // Jeton restauré, erreur API AllDebrid.
-        app.state.config.write().await.alldebrid_token = "test-token".into();
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                alldebrid_token: Some(crate::config::TokenUpdate::Set("test-token".into())),
+                ..Default::default()
+            },
+        )
+        .await;
         mock.with_inner(|s| {
             s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "Too many".into()));
         });
@@ -807,7 +774,7 @@ mod ops_more_tests {
             .unwrap_err();
         assert!(err.contains("bad torrent"));
 
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let err = add_torrent_file(&app.state, "x.torrent", vec![1], o)
             .await
             .unwrap_err();
@@ -949,14 +916,17 @@ mod ops_more_tests {
     async fn pause_and_resume_update_states_and_cancel_downloads() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
+        // Téléchargement factice qui attend son annulation.
         let token = CancellationToken::new();
-        app.state.controls.lock().unwrap().insert(
-            "d".repeat(40),
-            DownloadControl {
-                id: Uuid::new_v4(),
-                cancel: token.clone(),
-            },
-        );
+        let observed = token.clone();
+        app.state
+            .downloads
+            .reserve(&"d".repeat(40), 1)
+            .unwrap()
+            .start(|cancel| async move {
+                cancel.cancelled().await;
+                observed.cancel();
+            });
 
         let mut downloading = Torrent::default();
         downloading.uid = "1".into();
@@ -997,7 +967,15 @@ mod ops_more_tests {
             ],
         )
         .await;
+        // La pause annule la tâche, qui libère ensuite son créneau.
+        for _ in 0..200 {
+            if token.is_cancelled() && !app.state.downloads.is_running(&"d".repeat(40)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(token.is_cancelled());
+        assert!(!app.state.downloads.is_running(&"d".repeat(40)));
         let d = app.state.torrents.get(&"d".repeat(40)).await.unwrap();
         assert_eq!(d.state, TorrentState::Paused);
         assert!(d.paused);
@@ -1231,7 +1209,7 @@ mod ops_more_tests {
         assert_eq!(t.name, "reupload");
 
         // Jeton manquant.
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         app.state
             .torrents
             .edit(&"c".repeat(40), |t| {
@@ -1251,6 +1229,7 @@ mod ops_more_tests {
 mod ssrf_tests {
     use super::*;
     use crate::test_support::{MockAd, TestApp};
+    use std::sync::atomic::Ordering;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn add_any_fetches_url_torrents_and_rejects_private_targets() {

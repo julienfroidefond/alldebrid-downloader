@@ -6,7 +6,9 @@ mod alldebrid;
 mod api;
 mod auth;
 mod config;
+mod config_store;
 mod downloader;
+mod downloads;
 mod extract;
 mod files_plan;
 mod magnet;
@@ -255,7 +257,11 @@ async fn main() {
         "INFO",
         format!("Dossier de données : {}", data_dir.display()),
     );
-    if state.config.read().await.alldebrid_token.trim().is_empty() {
+    if state
+        .config
+        .read(|c| c.alldebrid_token.trim().is_empty())
+        .await
+    {
         state.log(
             "WARN",
             "Aucune clé API AllDebrid configurée : ouvrez Réglages pour connecter votre compte",
@@ -266,7 +272,7 @@ async fn main() {
             "INFO",
             format!(
                 "Identifiants administrateur chargés depuis l'environnement (utilisateur : {}).",
-                state.config.read().await.web_username
+                state.config.read(|c| c.web_username.clone()).await
             ),
         );
     }
@@ -283,7 +289,11 @@ async fn main() {
     // Supprime l'ancien artefact éventuel d'une version qui générait un secret.
     let _ = std::fs::remove_file(data_dir.join("initial-admin-password.txt"));
 
-    if !state.config.read().await.alldebrid_token.trim().is_empty() {
+    if !state
+        .config
+        .read(|c| c.alldebrid_token.trim().is_empty())
+        .await
+    {
         let state_refresh = state.clone();
         tokio::spawn(async move {
             manager::refresh_alldebrid_user(&state_refresh).await;

@@ -1,15 +1,14 @@
 use crate::alldebrid::{AllDebrid, is_retryable_unlock_error};
+use crate::downloads::Slot;
 use crate::model::{FileStatus, Torrent, TorrentFile};
 use crate::state::AppState;
 use crate::torrent_store::TorrentHandle;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 pub const CANCELLED_ERR: &str = "__cancelled__";
 const MAX_DIRECT_REDIRECTS: usize = 5;
@@ -25,26 +24,10 @@ const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_millis(1);
 #[cfg(not(test))]
 const DOWNLOAD_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-pub fn spawn_download(
-    state: Arc<AppState>,
-    handle: TorrentHandle,
-    token: String,
-    control_id: Uuid,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let hash = handle.hash().to_string();
-        run_download(state.clone(), handle, token, cancel).await;
-        {
-            let mut controls = state.controls.lock().unwrap();
-            if let Some(c) = controls.get(&hash)
-                && c.id == control_id
-            {
-                controls.remove(&hash);
-            }
-        }
-        state.notify_worker();
-    });
+/// Lance le téléchargement dans le créneau réservé : le créneau est libéré
+/// et le worker réveillé à la fin de la tâche (voir `Downloads`).
+pub fn spawn_download(state: Arc<AppState>, slot: Slot<'_>, handle: TorrentHandle, token: String) {
+    slot.start(move |cancel| run_download(state, handle, token, cancel));
 }
 
 async fn run_download(
@@ -59,7 +42,7 @@ async fn run_download(
     if t.uid != h.uid() {
         return;
     }
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let ad = state.alldebrid(token);
     let base_dir = PathBuf::from(if t.base_dir.is_empty() {
         &t.save_path
@@ -88,7 +71,7 @@ async fn run_download(
         return;
     }
 
-    let parallelism = cfg.download_parallelism.clamp(1, 8);
+    let parallelism = cfg.download_parallelism;
     let mut queue = selected_indices.into_iter();
     let mut set: tokio::task::JoinSet<(usize, Result<(), String>)> = tokio::task::JoinSet::new();
     let mut first_error: Option<String> = None;
@@ -230,12 +213,10 @@ async fn finish_download(state: &Arc<AppState>, h: &TorrentHandle) {
     else {
         return;
     };
-    state.rid.fetch_add(1, Ordering::Relaxed);
     if let Some(t) = &finished {
         state.stats.record_completion(t).await;
         state.log("INFO", format!("Téléchargement terminé : {}", t.name));
     }
-    state.notify_worker();
 }
 
 async fn fail_torrent(state: &Arc<AppState>, h: &TorrentHandle, msg: String) {
@@ -311,7 +292,7 @@ async fn send_direct_request(
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response, String> {
     let mut current = url::Url::parse(raw_url).map_err(|e| format!("URL invalide : {e}"))?;
-    let allow_private = state.allow_private_url_fetch.load(Ordering::Relaxed);
+    let allow_private = state.private_url_fetch_allowed();
     for attempt in 0..=MAX_DIRECT_REDIRECTS {
         let (host, addrs) =
             crate::net_guard::resolve_public_target(&current, allow_private).await?;
@@ -591,7 +572,6 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::model::{Availability, TorrentState};
-    use crate::state::DownloadControl;
     use crate::test_support::{MockAd, TestApp};
     use std::path::Path as StdPath;
     use uuid::Uuid;
@@ -1169,27 +1149,18 @@ mod tests {
             )],
         );
         let hash = insert(&app, t).await;
-        let control_id = Uuid::new_v4();
-        let cancel = CancellationToken::new();
-        app.state.controls.lock().unwrap().insert(
-            hash.clone(),
-            DownloadControl {
-                id: control_id,
-                cancel: cancel.clone(),
-            },
-        );
+        let slot = app.state.downloads.reserve(&hash, 1).unwrap();
         spawn_download(
             app.state.clone(),
+            slot,
             TorrentHandle::new(hash.clone(), u),
             "test-token".into(),
-            control_id,
-            cancel,
         );
         let mut done = false;
         for _ in 0..200 {
             let snapshot = app.state.torrents.get(&hash).await.unwrap();
             let finished = snapshot.state == TorrentState::Completed;
-            let control_gone = !app.state.controls.lock().unwrap().contains_key(&hash);
+            let control_gone = !app.state.downloads.is_running(&hash);
             if finished && control_gone {
                 done = true;
                 break;

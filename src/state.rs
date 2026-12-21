@@ -1,32 +1,27 @@
 use crate::ad_account::AdAccount;
 use crate::alldebrid::AllDebrid;
 use crate::config::Config;
+use crate::config_store::ConfigStore;
+use crate::downloads::Downloads;
 use crate::model::now;
 use crate::sessions::Sessions;
 use crate::stats::{SampleCounts, StatsHistory};
 use crate::torrent_store::TorrentStore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use time::{OffsetDateTime, UtcOffset};
-use tokio::sync::{Notify, RwLock};
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
+use tokio::sync::Notify;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LogEntry {
     pub ts: i64,
     pub level: String,
     pub message: String,
-}
-
-#[derive(Clone)]
-pub struct DownloadControl {
-    pub id: Uuid,
-    pub cancel: CancellationToken,
 }
 
 fn sanitize_log_message(message: &str) -> String {
@@ -51,10 +46,10 @@ fn sanitize_log_message(message: &str) -> String {
 
 pub struct AppState {
     pub data_dir: PathBuf,
-    pub config_path: PathBuf,
     /// Base SQLite unique (`data.sqlite`), accédée exclusivement via `storage`.
     db_path: PathBuf,
-    pub config: RwLock<Config>,
+    /// Configuration : lecture et modification exclusivement via le store.
+    pub config: ConfigStore,
     /// Registre des torrents (seul point de mutation et de persistance).
     pub torrents: TorrentStore,
     pub logs: Mutex<VecDeque<LogEntry>>,
@@ -62,17 +57,19 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Échantillons statistiques et historique des téléchargements terminés.
     pub stats: StatsHistory,
-    pub controls: Mutex<HashMap<String, DownloadControl>>,
+    /// Registre des téléchargements en cours (créneaux de téléchargement).
+    pub downloads: Downloads,
     /// Compte AllDebrid : utilisateur, PIN en attente, déduplication des erreurs.
     pub ad_account: AdAccount,
-    pub notify: Notify,
-    pub rid: AtomicU64,
+    /// Réveil de `manager_loop` ; partagé avec le registre des torrents.
+    pub notify: Arc<Notify>,
     #[allow(dead_code)]
     started_at: i64,
     pub http: Client,
     api_base: String,
-    /// Autorise le téléchargement d'URL .torrent vers des adresses privées
-    /// (uniquement activé dans les tests ; toujours false en production).
+    /// Autorise les téléchargements vers des adresses privées : n'existe que
+    /// dans les tests (faux serveurs locaux), voir `private_url_fetch_allowed`.
+    #[cfg(test)]
     pub allow_private_url_fetch: AtomicBool,
 }
 
@@ -102,24 +99,25 @@ impl AppState {
         let persisted_logs = crate::storage::load_logs(&db_path);
         let sessions = Sessions::new(db_path.clone());
         let stats = StatsHistory::new(db_path.clone());
-        let torrents = TorrentStore::open(db_path.clone(), state_path);
+        let notify = Arc::new(Notify::new());
+        let torrents = TorrentStore::open(db_path.clone(), state_path, notify.clone());
         torrents.read(|ts| stats.backfill_history(ts)).await;
+        let config = ConfigStore::new(config, db_path.clone(), config_path);
         Self {
             data_dir,
-            config_path,
             db_path,
-            config: RwLock::new(config),
+            config,
             torrents,
             logs: Mutex::new(VecDeque::from(persisted_logs)),
             sessions,
             stats,
-            controls: Mutex::new(HashMap::new()),
+            downloads: Downloads::new(notify.clone()),
             ad_account: AdAccount::default(),
-            notify: Notify::new(),
-            rid: AtomicU64::new(0),
+            notify,
             started_at: now(),
             http,
             api_base,
+            #[cfg(test)]
             allow_private_url_fetch: AtomicBool::new(false),
         }
     }
@@ -162,16 +160,23 @@ impl AppState {
         }
     }
 
-    pub async fn save_config(&self) {
-        let cfg = self.config.read().await.clone();
-        if let Err(e) = crate::storage::save_config(&self.db_path, &self.config_path, &cfg) {
-            self.log(
-                "ERROR",
-                format!("Sauvegarde de la configuration impossible: {e}"),
-            );
+    /// Les cibles réseau privées (loopback, LAN) sont toujours refusées en
+    /// production ; seuls les tests peuvent les autoriser.
+    pub fn private_url_fetch_allowed(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_private_url_fetch
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(test))]
+        {
+            false
         }
     }
 
+    /// Réveille `manager_loop` pour un événement qui n'est pas une mutation
+    /// de torrent (réglages modifiés, fin d'une tâche de téléchargement…) :
+    /// les mutations immédiates du registre réveillent déjà la boucle.
     pub fn notify_worker(&self) {
         self.notify.notify_one();
     }
@@ -353,17 +358,6 @@ mod tests {
         assert_eq!(logs[1].message, "erreur conservée");
         assert_eq!(logs[1].level, "ERROR");
         assert!(dir.child("data.sqlite").exists());
-    }
-
-    #[tokio::test]
-    async fn save_config_persists_current_configuration() {
-        let dir = TempDir::new();
-        let state = make_state(&dir, test_config(), "http://127.0.0.1:1").await;
-        state.config.write().await.listen_port = 4321;
-        state.save_config().await;
-        let loaded = Config::load(&dir.child("config.json"));
-        assert_eq!(loaded.listen_port, 4321);
-        assert_eq!(loaded.alldebrid_token, "test-token");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
