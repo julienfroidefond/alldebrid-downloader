@@ -1,0 +1,225 @@
+import { AnimatePresence, motion } from "motion/react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import type { Category, Notify } from "../../types";
+import { api, plural, postJson } from "../../lib";
+import { Icon } from "../Icon";
+import { Dialog, Switch } from "../ui";
+
+export function AddDialog({
+  open,
+  initialMagnet,
+  initialFiles,
+  categories,
+  addPausedDefault,
+  onClose,
+  onDone,
+  onToast,
+}: {
+  open: boolean;
+  initialMagnet?: string;
+  initialFiles?: File[];
+  categories: Category[];
+  addPausedDefault: boolean;
+  onClose: () => void;
+  onDone: () => void;
+  onToast: Notify;
+}) {
+  const [links, setLinks] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [category, setCategory] = useState("");
+  const [savePath, setSavePath] = useState("");
+  const [tags, setTags] = useState("");
+  const [paused, setPaused] = useState(addPausedDefault);
+  const [advanced, setAdvanced] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [over, setOver] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setLinks(initialMagnet || "");
+    setFiles(initialFiles || []);
+    setPaused(addPausedDefault);
+    setBusy(false);
+  }, [open]);
+
+  const linkCount = links.split("\n").filter((l) => l.trim()).length;
+  const total = linkCount + files.length;
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!total) return onToast("Ajoutez un lien magnet ou un fichier .torrent", "error");
+    setBusy(true);
+    let added = 0;
+    const errors: string[] = [];
+    try {
+      if (linkCount) {
+        try {
+          const r = await postJson<{ added: number; errors: string[] }>("/api/ui/torrents/add", {
+            magnet: links,
+            category,
+            save_path: savePath,
+            tags,
+            paused,
+          });
+          added += r.added;
+          errors.push(...(r.errors || []));
+        } catch (err: any) {
+          errors.push(err.message);
+        }
+      }
+      if (files.length) {
+        const fd = new FormData();
+        files.forEach((f) => fd.append("torrents", f, f.name));
+        fd.append("category", category);
+        fd.append("savepath", savePath);
+        fd.append("tags", tags);
+        fd.append("paused", String(paused));
+        const r = await api("/api/v2/torrents/add", { method: "POST", body: fd });
+        if ((await r.text()).trim().startsWith("Ok")) added += files.length;
+        else errors.push("Fichier .torrent refusé");
+      }
+      if (added) {
+        onToast(`${plural(added, "torrent envoyé", "torrents envoyés")} à AllDebrid`);
+        if (errors.length) onToast(errors.join(" · "), "error");
+        onDone();
+      } else onToast(errors.join(" · ") || "Ajout refusé", "error");
+    } catch (err: any) {
+      onToast(err.message || "Ajout impossible", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const addFiles = (list: FileList | null) => {
+    const picked = Array.from(list || []).filter((f) => f.name.toLowerCase().endsWith(".torrent"));
+    setFiles((cur) => [...cur, ...picked.filter((p) => !cur.some((c) => c.name === p.name))]);
+  };
+
+  return (
+    <Dialog open={open} onClose={onClose} title="Ajouter des torrents" wide>
+      <form onSubmit={submit} className="add">
+        <h2 className="dialog-title">Ajouter des torrents</h2>
+        <div className="field">
+          <label htmlFor="add-links">Liens magnet ou URL .torrent</label>
+          <textarea
+            id="add-links"
+            rows={4}
+            value={links}
+            onChange={(e) => setLinks(e.target.value)}
+            placeholder="magnet:?xt=urn:btih:…"
+            spellCheck={false}
+            autoFocus
+          />
+          <span className="hint">Un lien par ligne.</span>
+        </div>
+
+        <div
+          className={`dropzone ${over ? "is-over" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setOver(true);
+          }}
+          onDragLeave={() => setOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setOver(false);
+            addFiles(e.dataTransfer.files);
+          }}
+          onClick={() => fileRef.current?.click()}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && fileRef.current?.click()}
+        >
+          <input ref={fileRef} type="file" multiple accept=".torrent,application/x-bittorrent" hidden onChange={(e) => addFiles(e.target.files)} />
+          <Icon name="file" />
+          <span>
+            <strong>Fichiers .torrent</strong> : glissez-les ici ou cliquez pour choisir
+          </span>
+        </div>
+        <AnimatePresence initial={false}>
+          {files.map((f) => (
+            <motion.div
+              key={f.name}
+              className="chosen-file"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+            >
+              <Icon name="file" />
+              <span className="ellipsis">{f.name}</span>
+              <button type="button" className="icon-btn icon-btn-sm" aria-label={`Retirer ${f.name}`} onClick={() => setFiles((c) => c.filter((x) => x !== f))}>
+                <Icon name="close" />
+              </button>
+            </motion.div>
+          ))}
+        </AnimatePresence>
+
+        <div className="field">
+          <span className="label">Catégorie</span>
+          <div className="choice-row">
+            <button type="button" className={`choice ${!category ? "is-on" : ""}`} onClick={() => setCategory("")}>
+              Aucune
+            </button>
+            {categories.map((c) => (
+              <button
+                type="button"
+                key={c.name}
+                className={`choice ${category === c.name ? "is-on" : ""}`}
+                onClick={() => setCategory(c.name)}
+                title={c.save_path || undefined}
+              >
+                {c.name}
+              </button>
+            ))}
+            <input
+              className="choice-input"
+              placeholder="Autre…"
+              aria-label="Autre catégorie"
+              value={categories.some((c) => c.name === category) ? "" : category}
+              onChange={(e) => setCategory(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <button type="button" className="disclosure" aria-expanded={advanced} onClick={() => setAdvanced((a) => !a)}>
+          <Icon name="chevron" /> Options
+        </button>
+        <AnimatePresence initial={false}>
+          {advanced && (
+            <motion.div
+              className="advanced"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2 }}
+            >
+              <div className="form-grid">
+                <div className="field">
+                  <label htmlFor="add-path">Dossier</label>
+                  <input id="add-path" value={savePath} onChange={(e) => setSavePath(e.target.value)} placeholder="Dossier de la catégorie" />
+                </div>
+                <div className="field">
+                  <label htmlFor="add-tags">Tags</label>
+                  <input id="add-tags" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="séparés par des virgules" />
+                </div>
+              </div>
+              <Switch checked={paused} onChange={setPaused} label="Ajouter en pause" />
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <div className="dialog-actions">
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            Annuler
+          </button>
+          <button className="btn btn-primary" disabled={busy || !total}>
+            {busy ? <span className="spinner" /> : total > 1 ? `Envoyer ${total} torrents` : "Envoyer à AllDebrid"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

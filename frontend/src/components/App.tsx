@@ -7,7 +7,7 @@ import { Login } from "./Login";
 import { LogsView } from "./Logs";
 import { SettingsView } from "./Settings";
 import { StatsView } from "./Stats";
-import { AddDialog, TorrentView } from "./Torrents";
+import { AddDialog, TorrentView } from "./torrents";
 import { spring } from "./ui";
 
 type Toast = { id: number; message: string; tone: "success" | "error" | "info" };

@@ -159,16 +159,20 @@ export function useTweened(target: number, duration = 650) {
   return value;
 }
 
-export function useInterval(fn: () => void, ms: number | null) {
+/**
+ * Calls `fn` every `ms` milliseconds (`null` stops it). Ticks are skipped while
+ * the tab is hidden, unless `background` is set.
+ */
+export function useInterval(fn: () => void, ms: number | null, { background = false } = {}) {
   const saved = useRef(fn);
   saved.current = fn;
   useEffect(() => {
     if (ms == null) return;
     const id = window.setInterval(() => {
-      if (document.visibilityState === "visible") saved.current();
+      if (background || document.visibilityState === "visible") saved.current();
     }, ms);
     return () => clearInterval(id);
-  }, [ms]);
+  }, [ms, background]);
 }
 
 export async function copyText(text: string) {
