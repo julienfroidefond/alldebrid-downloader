@@ -1007,15 +1007,16 @@ mod config_more_tests {
         assert!(!changes.credentials_changed);
         assert!(!cfg.has_web_password());
 
+        let password = crate::test_support::test_password();
         let changes = cfg
             .apply_patch(ConfigPatch {
-                web_password: Some("n0uveau".into()),
+                web_password: Some(password.to_string()),
                 ..Default::default()
             })
             .unwrap();
         assert!(changes.credentials_changed && changes.changed);
         assert!(cfg.web_password_hash.starts_with("$argon2"));
-        assert!(cfg.verify_web_password("n0uveau"));
+        assert!(cfg.verify_web_password(password));
     }
 
     #[test]
