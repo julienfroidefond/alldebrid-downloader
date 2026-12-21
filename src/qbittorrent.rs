@@ -1940,6 +1940,8 @@ mod tests {
         .await;
         assert_eq!(body_text(resp).await, "Fails.");
 
+        // Limite AllDebrid atteinte : le torrent est accepté et mis en pause
+        // en attendant qu'un créneau se libère.
         mock.with_inner(|s| {
             s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "too many".into()));
         });
@@ -1953,6 +1955,31 @@ mod tests {
                     "urls",
                     None,
                     format!("magnet:?xt=urn:btih:{}&dn=other", "3".repeat(40)).as_bytes(),
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        let other = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
+        assert!(other.ad_upload_pending);
+        assert!(other.paused);
+        assert_eq!(other.state, TorrentState::Paused);
+        assert!(other.error.is_none());
+
+        // Autre erreur AllDebrid : toujours refusée.
+        mock.with_inner(|s| {
+            s.upload_error = Some(("MAGNET_MUST_BE_PREMIUM".into(), "premium".into()));
+        });
+        let resp = send(
+            &router,
+            post_multipart(
+                "/api/v2/torrents/add",
+                Some(&cookie),
+                "b4",
+                &[(
+                    "urls",
+                    None,
+                    format!("magnet:?xt=urn:btih:{}&dn=premium", "4".repeat(40)).as_bytes(),
                 )],
             ),
         )

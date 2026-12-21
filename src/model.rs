@@ -143,6 +143,8 @@ pub struct Torrent {
     pub state: TorrentState,
     pub availability: Availability,
     pub paused: bool,
+    /// En attente d'un créneau AllDebrid (limite de magnets actifs atteinte).
+    pub ad_upload_pending: bool,
     pub error: Option<String>,
     /// Taille des fichiers sélectionnés
     pub size: u64,
@@ -496,7 +498,12 @@ impl Torrent {
     /// interrompu (aucun identifiant AllDebrid ni lien direct) passe en erreur,
     /// sinon le torrent resterait « en attente d'AllDebrid » indéfiniment.
     pub fn recover_after_restart(&mut self) {
-        if self.awaiting_upload() {
+        if self.ad_upload_pending && self.alldebrid_id.is_none() {
+            // Toujours en attente d'un créneau AllDebrid : repris rapidement.
+            self.paused = true;
+            self.state = TorrentState::Paused;
+            self.next_retry_at = None;
+        } else if self.awaiting_upload() {
             self.upload_interrupted();
         } else if self.state == TorrentState::Downloading {
             self.state = if self.paused {
@@ -760,6 +767,11 @@ impl Torrent {
             return false;
         }
         self.paused = false;
+        if self.ad_upload_pending {
+            self.state = TorrentState::Queued;
+            self.next_retry_at = None;
+            return true;
+        }
         if self.state == TorrentState::Paused {
             if self.ad_ready && self.files_fetched {
                 self.queue();
@@ -773,6 +785,19 @@ impl Torrent {
             }
         }
         true
+    }
+
+    /// AllDebrid a refusé l'envoi car trop de magnets sont actifs : le torrent
+    /// est accepté localement en pause et renvoyé plus tard automatiquement.
+    pub fn defer_ad_upload(&mut self, retry_at: i64) {
+        self.ad_upload_pending = true;
+        self.paused = true;
+        self.state = TorrentState::Paused;
+        self.ad_status = "En attente AllDebrid".to_string();
+        self.ad_status_code = AD_CODE_NONE;
+        self.availability = Availability::DebridDownloading;
+        self.error = None;
+        self.next_retry_at = Some(retry_at);
     }
 
     /// Réserve la relance d'un torrent : seul un torrent en erreur, sans autre

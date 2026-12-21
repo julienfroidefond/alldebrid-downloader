@@ -18,6 +18,9 @@ pub struct AddOptions {
     pub paused: Option<bool>,
 }
 
+/// Délai avant de retenter l'envoi d'un torrent en attente à AllDebrid.
+const AD_UPLOAD_RETRY_SECS: i64 = 15;
+
 fn build_placeholder_torrent(
     uid: &str,
     hash: &str,
@@ -202,6 +205,21 @@ pub async fn add_magnet(
             );
             Ok(hash)
         }
+        Err(e) if e.code == "MAGNET_TOO_MANY_ACTIVE" => {
+            let retry_at = now() + AD_UPLOAD_RETRY_SECS;
+            state
+                .torrents
+                .update(&handle, |t| t.defer_ad_upload(retry_at))
+                .await;
+            state.log(
+                "WARN",
+                format!(
+                    "AllDebrid saturé : « {} » mis en pause et repris automatiquement dès qu'un créneau se libère",
+                    parsed.name.clone().unwrap_or_else(|| parsed.hash.clone())
+                ),
+            );
+            Ok(parsed.hash.clone())
+        }
         Err(e) => {
             let msg = upload_error_message(&e);
             state
@@ -267,10 +285,44 @@ pub async fn add_torrent_file(
         return Err("Clé API AllDebrid non configurée".to_string());
     }
     let ad = state.alldebrid(token);
-    let uploaded = ad
-        .upload_torrent_file(&safe_filename, bytes)
-        .await
-        .map_err(|e| format!("AllDebrid : {e}"))?;
+    let uploaded = match ad.upload_torrent_file(&safe_filename, &bytes).await {
+        Ok(uploaded) => uploaded,
+        Err(e) if e.code == "MAGNET_TOO_MANY_ACTIVE" => {
+            let Some(hash) = local_hash else {
+                return Err(upload_error_message(&e));
+            };
+            if let Some(existing) = state.torrents.get(&hash).await {
+                if existing.state != TorrentState::Error {
+                    return Ok(hash);
+                }
+                replace_errored(state, &hash).await;
+            }
+            let parsed = ParsedMagnet {
+                hash: hash.clone(),
+                name: safe_filename
+                    .strip_suffix(".torrent")
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+                tracker: String::new(),
+            };
+            let uid = Uuid::new_v4().to_string();
+            let mut t = build_placeholder_torrent(&uid, &hash, &parsed, None, &opts, &cfg);
+            t.defer_ad_upload(now() + AD_UPLOAD_RETRY_SECS);
+            if t.name.is_empty() {
+                t.name = safe_filename.clone();
+            }
+            state.torrents.insert(t).await;
+            state.log(
+                "WARN",
+                format!(
+                    "AllDebrid saturé : « {} » mis en pause et repris automatiquement dès qu'un créneau se libère",
+                    safe_filename
+                ),
+            );
+            return Ok(hash);
+        }
+        Err(e) => return Err(upload_error_message(&e)),
+    };
     let hash = uploaded.hash.trim().to_lowercase();
     if hash.is_empty() {
         let _ = ad.magnet_delete(uploaded.id).await;
@@ -423,6 +475,138 @@ mod torrent_info {
             dst.copy_from_slice(&v.to_be_bytes());
         }
         out
+    }
+}
+
+/// Renvoie à AllDebrid les torrents mis en pause faute de créneau disponible.
+///
+/// Appelé régulièrement par le gestionnaire en arrière-plan. En cas de limite
+/// toujours atteinte, tous les torrents en attente sont repoussés d'un délai
+/// commun pour éviter de marteler l'API.
+pub async fn resume_pending_ad_uploads(state: &Arc<AppState>) {
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
+    if token.is_empty() {
+        return;
+    }
+    let now_ts = now();
+    let pending: Vec<Torrent> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| {
+                t.ad_upload_pending
+                    && t.alldebrid_id.is_none()
+                    && t.next_retry_at.is_none_or(|ts| ts <= now_ts)
+            })
+            .cloned()
+            .collect()
+        })
+        .await;
+    if pending.is_empty() {
+        return;
+    }
+    let mut pending = pending;
+    pending.sort_by_key(|t| (t.added_on, t.hash.clone()));
+    let ad = state.alldebrid(token);
+    for t in pending {
+        let handle = TorrentHandle::of(&t);
+        let still_pending = state.torrents.get(&t.hash).await.is_some_and(|cur| {
+            cur.uid == t.uid
+                && cur.ad_upload_pending
+                && cur.alldebrid_id.is_none()
+                && cur.next_retry_at.is_none_or(|ts| ts <= now())
+        });
+        if !still_pending {
+            continue;
+        }
+        let Some(magnet) = t
+            .magnet
+            .clone()
+            .or_else(|| magnet_from_hash(&t.hash, &t.name))
+        else {
+            continue;
+        };
+        match ad.upload_magnet(&magnet).await {
+            Ok(uploaded) => {
+                let applied = state
+                    .torrents
+                    .update(&handle, |cur| {
+                        cur.ad_upload_pending = false;
+                        cur.paused = false;
+                        cur.next_retry_at = None;
+                        apply_upload_success(cur, &uploaded);
+                        (cur.hash.clone(), cur.name.clone())
+                    })
+                    .await;
+                let Some((_, name)) = applied else {
+                    let _ = ad.magnet_delete(uploaded.id).await;
+                    continue;
+                };
+                let id = uploaded.id;
+                state.log(
+                    "INFO",
+                    format!(
+                        "Torrent envoyé à AllDebrid après libération d'un créneau : {name} (id {id}, {} )",
+                        if uploaded.ready {
+                            "disponible immédiatement"
+                        } else {
+                            "en préparation"
+                        }
+                    ),
+                );
+            }
+            Err(e) if e.code == "MAGNET_TOO_MANY_ACTIVE" => {
+                let next = now() + AD_UPLOAD_RETRY_SECS;
+                state
+                    .torrents
+                    .update_all(|cur| {
+                        if cur.ad_upload_pending
+                            && cur.alldebrid_id.is_none()
+                            && cur.next_retry_at != Some(next)
+                        {
+                            cur.next_retry_at = Some(next);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .await;
+                return;
+            }
+            Err(e)
+                if matches!(
+                    e.code.as_str(),
+                    "RATE_LIMITED" | "NETWORK_ERROR" | "PARSE_ERROR"
+                ) || e.code.starts_with("HTTP_") =>
+            {
+                let next = now() + AD_UPLOAD_RETRY_SECS;
+                state
+                    .torrents
+                    .update_deferred(&handle, |cur| {
+                        cur.next_retry_at = Some(next);
+                    })
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let msg = upload_error_message(&e);
+                state
+                    .torrents
+                    .update(&handle, |cur| {
+                        cur.ad_upload_pending = false;
+                        cur.next_retry_at = None;
+                        cur.reject(msg.clone());
+                        cur.ad_status_code = AD_CODE_NONE;
+                    })
+                    .await;
+                state.log(
+                    "ERROR",
+                    format!("Échec de l'ajout du torrent « {} » : {msg}", t.name),
+                );
+            }
+        }
     }
 }
 
@@ -646,6 +830,7 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
     let targets = resolve_hashes(state, hashes).await;
     let removed = state.torrents.remove_many(&targets).await;
     let removed_hashes: Vec<String> = removed.iter().map(|t| t.hash.clone()).collect();
+    let freed_ad_slot = removed.iter().any(|t| t.alldebrid_id.is_some());
     // Attendre la fin réelle des tâches annulées : sinon elles pourraient
     // encore écrire (ou déplacer un extrait) après la suppression des fichiers.
     if !state
@@ -693,6 +878,27 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
                 }
             ),
         );
+    }
+    if freed_ad_slot {
+        let pending: Vec<String> = state
+            .torrents
+            .read(|ts| {
+                ts.filter(|t| {
+                    t.ad_upload_pending && t.alldebrid_id.is_none() && t.next_retry_at.is_some()
+                })
+                .map(|t| t.hash.clone())
+                .collect()
+            })
+            .await;
+        if !pending.is_empty() {
+            state
+                .torrents
+                .update_many(&pending, |t| {
+                    t.next_retry_at = None;
+                    true
+                })
+                .await;
+        }
     }
 }
 
@@ -1052,10 +1258,10 @@ mod ops_more_tests {
         )
         .await;
         mock.with_inner(|s| {
-            s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "Too many".into()));
+            s.upload_error = Some(("MAGNET_MUST_BE_PREMIUM".into(), "premium".into()));
         });
         let err = add_magnet(&app.state, &magnet, opts()).await.unwrap_err();
-        assert!(err.contains("trop de magnets actifs"));
+        assert!(err.contains("compte premium requis"));
         let t = app.state.torrents.get(&"3".repeat(40)).await.unwrap();
         assert_eq!(t.state, TorrentState::Error);
         assert_eq!(t.availability, Availability::Error);
@@ -1878,6 +2084,71 @@ mod ops_more_tests {
             name
         )
         .into_bytes()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_magnet_too_many_active_pauses_then_resumes_automatically() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "too many".into()));
+        });
+        let magnet = format!("magnet:?xt=urn:btih:{}&dn=queued-ad", "e".repeat(40));
+        let hash = add_magnet(&app.state, &magnet, opts()).await.unwrap();
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert!(t.ad_upload_pending);
+        assert!(t.paused);
+        assert_eq!(t.state, TorrentState::Paused);
+        assert!(t.alldebrid_id.is_none());
+        assert!(t.error.is_none());
+
+        mock.with_inner(|s| s.upload_error = None);
+        app.state
+            .torrents
+            .edit(&hash, |t| t.next_retry_at = None)
+            .await;
+        resume_pending_ad_uploads(&app.state).await;
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert!(!t.ad_upload_pending);
+        assert!(!t.paused);
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert!(t.ad_ready);
+        assert!(t.alldebrid_id.is_some());
+        assert!(t.error.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn add_torrent_file_too_many_active_pauses_then_resumes_automatically() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        mock.with_inner(|s| {
+            s.file_upload_error = Some(("MAGNET_TOO_MANY_ACTIVE".into(), "too many".into()));
+        });
+        let bytes = bencoded_torrent("queued-file");
+        let hash = torrent_info::info_hash(&bytes).unwrap();
+        let got = add_torrent_file(&app.state, "queued-file.torrent", bytes, opts())
+            .await
+            .unwrap();
+        assert_eq!(got, hash);
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert!(t.ad_upload_pending);
+        assert!(t.paused);
+        assert_eq!(t.state, TorrentState::Paused);
+        assert!(t.alldebrid_id.is_none());
+        assert!(t.error.is_none());
+
+        mock.with_inner(|s| s.file_upload_error = None);
+        app.state
+            .torrents
+            .edit(&hash, |t| t.next_retry_at = None)
+            .await;
+        resume_pending_ad_uploads(&app.state).await;
+        let t = app.state.torrents.get(&hash).await.unwrap();
+        assert!(!t.ad_upload_pending);
+        assert!(!t.paused);
+        assert!(t.alldebrid_id.is_some());
+        assert!(t.ad_ready);
+        assert!(t.error.is_none());
     }
 
     #[test]
