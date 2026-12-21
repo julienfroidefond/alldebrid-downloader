@@ -36,7 +36,7 @@ fn break_config_persistence(app: &TestApp) {
     .unwrap();
 }
 
-mod alldebrid_tests;
-mod settings_tests;
-mod stats_dashboard_tests;
-mod ui_tests;
+mod alldebrid;
+mod settings;
+mod stats_dashboard;
+mod ui;

@@ -829,6 +829,3 @@ pub fn normalize_tags(tags: &str) -> String {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod config_more_tests;

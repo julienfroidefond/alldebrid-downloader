@@ -582,6 +582,3 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     }
     resp
 }
-
-#[cfg(test)]
-mod security_tests;

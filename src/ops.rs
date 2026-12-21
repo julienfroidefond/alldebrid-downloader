@@ -20,7 +20,4 @@ pub(crate) use add::{add_magnet, magnet_from_hash};
 use std::sync::Arc;
 
 #[cfg(test)]
-mod ops_more_tests;
-
-#[cfg(test)]
-mod ssrf_tests;
+mod tests;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{TempDir, test_password};
 
 #[test]
 fn sanitize_blocks_traversal_and_separators() {
@@ -22,3 +23,8 @@ fn normalizes_extensions_and_tags() {
     assert_eq!(normalize_tags("sonarr, auto,sonarr, "), "sonarr, auto");
     assert_eq!(normalize_tags(""), "");
 }
+
+#[cfg(unix)]
+mod load_save;
+mod patch;
+mod paths;

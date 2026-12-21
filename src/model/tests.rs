@@ -10,5 +10,5 @@ fn file(size: u64, downloaded: u64, selected: bool, status: FileStatus) -> Torre
     }
 }
 
-mod lifecycle_tests;
-mod progress_tests;
+mod lifecycle;
+mod progress;

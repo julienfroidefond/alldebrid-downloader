@@ -267,3 +267,5 @@ async fn auth_middleware_allows_and_rejects_per_route_family() {
     let resp = send(&protected, get_req("/api/ui/secret", Some("SID=invalid"))).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+mod security;

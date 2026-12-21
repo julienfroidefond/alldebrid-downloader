@@ -56,6 +56,7 @@ fn bencoded_torrent(name: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-mod add_tests;
-mod delete_tests;
-mod retry_tests;
+mod add;
+mod delete;
+mod retry;
+mod ssrf;

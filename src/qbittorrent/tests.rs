@@ -73,8 +73,9 @@ fn find<'a>(list: &'a Value, hash: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("torrent {hash} absent"))
 }
 
-mod actions_tests;
-mod add_tests;
-mod app_tests;
-mod info_tests;
-mod sync_tests;
+mod actions;
+mod add;
+mod app;
+mod info;
+mod security;
+mod sync;

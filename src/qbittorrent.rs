@@ -301,6 +301,3 @@ pub use transfer::{sync_maindata, transfer_info};
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod security_tests;
