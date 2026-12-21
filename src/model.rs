@@ -59,6 +59,14 @@ pub enum FileStatus {
     Skipped,
 }
 
+/// Statut affiché pendant l'extraction des archives.
+pub const EXTRACTION_STATUS: &str = "Extraction des archives…";
+/// Statuts de fin d'extraction : ne contiennent ni « extraction » ni
+/// « décompression », pour que `is_extracting` redevienne faux.
+pub const EXTRACTION_DONE_STATUS: &str = "Archives extraites";
+pub const EXTRACTION_FAILED_STATUS: &str = "Archives non extraites";
+pub const EXTRACTION_PENDING_STATUS: &str = "Archives à extraire";
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct TorrentFile {
@@ -190,8 +198,20 @@ impl Torrent {
         }
     }
 
-    /// L'extraction des archives est une étape de traitement, sans progression en octets.
+    /// L'extraction des archives est une étape de traitement, sans progression
+    /// en octets. Seul un torrent en cours de téléchargement local peut être en
+    /// extraction : un statut résiduel (arrêt pendant l'extraction) ne fait
+    /// pas afficher `extracting: true` à vie.
     pub fn is_extracting(&self) -> bool {
+        if self.state != TorrentState::Downloading {
+            return false;
+        }
+        let status = self.ad_status.to_lowercase();
+        status.contains("extraction") || status.contains("décompression")
+    }
+
+    /// Statut AllDebrid résiduel de l'extraction, quel que soit l'état.
+    fn has_extraction_status(&self) -> bool {
         let status = self.ad_status.to_lowercase();
         status.contains("extraction") || status.contains("décompression")
     }
@@ -389,6 +409,9 @@ impl Torrent {
     pub fn fail(&mut self, msg: impl Into<String>) {
         self.state = TorrentState::Error;
         self.error = Some(msg.into());
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_FAILED_STATUS.to_string();
+        }
         self.interrupt();
     }
 
@@ -511,11 +534,19 @@ impl Torrent {
 
     /// Étape d'extraction des archives, comptée comme téléchargement local.
     pub fn start_extraction(&mut self) {
-        self.ad_status = "Extraction des archives…".to_string();
+        self.ad_status = EXTRACTION_STATUS.to_string();
         self.state = TorrentState::Downloading;
     }
 
-    /// Remplace les fichiers par le résultat de l'extraction.
+    /// Extraction interrompue (pause) : elle sera refaite à la reprise.
+    pub fn suspend_extraction(&mut self) {
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_PENDING_STATUS.to_string();
+        }
+    }
+
+    /// Remplace les fichiers par le résultat de l'extraction. `content_path`
+    /// est le sous-dossier dédié au job (jamais le dossier de destination).
     pub fn replace_with_extracted(&mut self, files: Vec<TorrentFile>, content_path: String) {
         self.files = files;
         self.total_size = 0;
@@ -524,6 +555,9 @@ impl Torrent {
 
     /// Fin du téléchargement local : tous les fichiers sélectionnés sont prêts.
     pub fn complete(&mut self) {
+        if self.has_extraction_status() {
+            self.ad_status = EXTRACTION_DONE_STATUS.to_string();
+        }
         self.state = TorrentState::Completed;
         self.availability = Availability::Available;
         self.completion_on = Some(now());
@@ -841,6 +875,9 @@ mod tests {
 
         assert!(!t.is_extracting());
         t.ad_status = "Extraction des archives…".into();
+        // Terminé : un statut d'extraction résiduel n'est pas une extraction en cours.
+        assert!(!t.is_extracting());
+        t.state = TorrentState::Downloading;
         assert!(t.is_extracting());
         t.ad_status = "DÉCOMPRESSION".into();
         assert!(t.is_extracting());
@@ -1349,5 +1386,46 @@ mod tests {
     fn timestamps_are_current_unix_seconds() {
         let ts = now();
         assert!(ts > 1_500_000_000);
+    }
+
+    #[test]
+    fn extraction_status_is_reset_by_complete_fail_and_pause() {
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            ..Default::default()
+        };
+        t.start_extraction();
+        assert!(t.is_extracting());
+        t.complete();
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_DONE_STATUS);
+
+        let mut t = Torrent::default();
+        t.start_extraction();
+        t.fail("Extraction impossible");
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_FAILED_STATUS);
+
+        let mut t = Torrent::default();
+        t.start_extraction();
+        t.suspend_extraction();
+        assert!(!t.is_extracting());
+        assert_eq!(t.ad_status, EXTRACTION_PENDING_STATUS);
+
+        // Un statut résiduel (arrêt pendant l'extraction) n'est pas une extraction en cours.
+        let t = Torrent {
+            ad_status: EXTRACTION_STATUS.into(),
+            state: TorrentState::Queued,
+            ..Default::default()
+        };
+        assert!(!t.is_extracting());
+
+        // Statut AllDebrid ordinaire : intact.
+        let mut t = Torrent {
+            ad_status: "Ready".into(),
+            ..Default::default()
+        };
+        t.complete();
+        assert_eq!(t.ad_status, "Ready");
     }
 }
