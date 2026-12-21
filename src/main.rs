@@ -18,6 +18,7 @@ mod sessions;
 mod state;
 mod stats;
 mod storage;
+mod torrent_store;
 #[cfg(test)]
 mod test_support;
 mod web;
