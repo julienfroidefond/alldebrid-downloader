@@ -310,6 +310,318 @@ impl Torrent {
             })
             .sum();
     }
+
+    /// Recalcule les agrégats dérivés des fichiers : taille totale, taille
+    /// sélectionnée et octets téléchargés. Sans liste de fichiers, les tailles
+    /// annoncées par AllDebrid sont conservées telles quelles.
+    pub fn refresh_totals(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let total: u64 = self.files.iter().map(|f| f.size).sum();
+        if total > 0 {
+            self.total_size = total;
+        }
+        let selected = self.selected_size();
+        self.size = if selected > 0 {
+            selected
+        } else {
+            self.total_size
+        };
+        if self.state == TorrentState::Completed && selected > 0 {
+            self.downloaded = selected;
+        } else {
+            self.recompute_downloaded();
+        }
+    }
+
+    fn selected_size(&self) -> u64 {
+        self.files.iter().filter(|f| f.selected).map(|f| f.size).sum()
+    }
+
+    /// Tous les fichiers sélectionnés sont-ils téléchargés ?
+    pub fn all_selected_done(&self) -> bool {
+        self.files
+            .iter()
+            .filter(|f| f.selected)
+            .all(|f| f.status == FileStatus::Done)
+    }
+
+    /// Les fichiers sont connus et le torrent attend un créneau de téléchargement.
+    pub fn can_start(&self) -> bool {
+        self.state == TorrentState::Queued && !self.paused && self.ad_ready && self.files_fetched
+    }
+
+    // --- Transitions d'état -------------------------------------------------
+    //
+    // Chaque transition encode une règle métier ; les champs dérivés (tailles,
+    // octets téléchargés) sont recalculés par le `TorrentStore` après mutation.
+
+    /// Remise en état au chargement : un téléchargement interrompu par l'arrêt
+    /// du serveur repart en file (ou reste en pause).
+    pub fn recover_after_restart(&mut self) {
+        if self.state == TorrentState::Downloading {
+            self.state = if self.paused {
+                TorrentState::Paused
+            } else {
+                TorrentState::Queued
+            };
+        }
+        self.interrupt();
+    }
+
+    /// Arrêt du transfert local (pause, suppression, erreur) : vitesse nulle et
+    /// fichiers en cours repassés en attente pour une reprise ultérieure.
+    pub fn interrupt(&mut self) {
+        self.dlspeed = 0;
+        for f in &mut self.files {
+            if f.status == FileStatus::Downloading {
+                f.status = FileStatus::Pending;
+            }
+        }
+    }
+
+    /// Passage en erreur ; la disponibilité est laissée intacte.
+    pub fn fail(&mut self, msg: impl Into<String>) {
+        self.state = TorrentState::Error;
+        self.error = Some(msg.into());
+        self.interrupt();
+    }
+
+    /// Torrent introuvable ou sans source chez AllDebrid.
+    pub fn mark_unavailable(&mut self, msg: impl Into<String>) {
+        self.fail(msg);
+        self.availability = Availability::Unavailable;
+    }
+
+    /// Refus d'AllDebrid (ou configuration manquante) au moment de l'envoi.
+    pub fn reject(&mut self, msg: impl Into<String>) {
+        self.fail(msg);
+        self.availability = Availability::Error;
+        self.ad_status = "Erreur".to_string();
+    }
+
+    /// AllDebrid signale un échec ; les codes « indisponible » programment une
+    /// nouvelle tentative automatique si `retry_at` est fourni et que le
+    /// torrent n'est pas en pause.
+    pub fn debrid_failed(&mut self, msg: impl Into<String>, unavailable: bool, retry_at: Option<i64>) {
+        self.fail(msg);
+        self.availability = if unavailable {
+            Availability::Unavailable
+        } else {
+            Availability::Error
+        };
+        if unavailable
+            && !self.paused
+            && let Some(at) = retry_at
+        {
+            self.next_retry_at = Some(at);
+        }
+    }
+
+    /// Un sondage AllDebrid n'a pas retrouvé le magnet. Au troisième échec
+    /// consécutif, le torrent est déclaré indisponible (renvoie `true`).
+    pub fn missing_tick(&mut self) -> bool {
+        self.missing_ticks = self.missing_ticks.saturating_add(1);
+        if self.missing_ticks >= 3 && self.state != TorrentState::Error && !self.ad_ready {
+            self.mark_unavailable("Torrent introuvable chez AllDebrid (expiré ou supprimé)");
+            self.ad_status = "Introuvable".to_string();
+            self.ad_status_code = 15;
+            return true;
+        }
+        false
+    }
+
+    /// En attente d'AllDebrid (préparation ou listage des fichiers), sauf en pause.
+    pub fn wait_for_debrid(&mut self) {
+        self.state = if self.paused {
+            TorrentState::Paused
+        } else {
+            TorrentState::Fetching
+        };
+    }
+
+    /// En file d'attente de téléchargement local, sauf en pause.
+    pub fn queue(&mut self) {
+        self.state = if self.paused {
+            TorrentState::Paused
+        } else {
+            TorrentState::Queued
+        };
+    }
+
+    /// AllDebrid prépare encore le torrent : retour en préparation, sauf en
+    /// pause ou si le torrent est déjà terminé.
+    pub fn debrid_downloading(&mut self) {
+        self.availability = Availability::DebridDownloading;
+        if self.state != TorrentState::Paused && self.state != TorrentState::Completed {
+            self.state = TorrentState::Fetching;
+        }
+        self.error = None;
+    }
+
+    /// AllDebrid a terminé la préparation. Renvoie `true` si le torrent vient
+    /// de devenir prêt.
+    pub fn debrid_ready(&mut self) -> bool {
+        let was_ready = self.ad_ready;
+        self.ad_ready = true;
+        if self.ready_on.is_none() {
+            self.ready_on = Some(now());
+        }
+        self.availability = Availability::Available;
+        self.error = None;
+        if self.state != TorrentState::Paused && self.state != TorrentState::Completed {
+            self.wait_for_debrid();
+        }
+        !was_ready
+    }
+
+    /// Les fichiers AllDebrid sont connus : le torrent entre en file locale.
+    pub fn files_ready(&mut self, files: Vec<TorrentFile>, base_dir: String, content_path: String) {
+        self.files = files;
+        self.files_fetched = true;
+        self.base_dir = base_dir;
+        self.content_path = content_path;
+        self.availability = Availability::Available;
+        self.error = None;
+        self.downloaded = 0;
+        self.queue();
+    }
+
+    /// Démarrage du téléchargement local, si le torrent est éligible.
+    pub fn start_downloading(&mut self) -> bool {
+        if !self.can_start() {
+            return false;
+        }
+        self.state = TorrentState::Downloading;
+        self.error = None;
+        self.dlspeed = 0;
+        self.last_activity = now();
+        true
+    }
+
+    /// Étape d'extraction des archives, comptée comme téléchargement local.
+    pub fn start_extraction(&mut self) {
+        self.ad_status = "Extraction des archives…".to_string();
+        self.state = TorrentState::Downloading;
+    }
+
+    /// Remplace les fichiers par le résultat de l'extraction.
+    pub fn replace_with_extracted(&mut self, files: Vec<TorrentFile>, content_path: String) {
+        self.files = files;
+        self.total_size = 0;
+        self.content_path = content_path;
+    }
+
+    /// Fin du téléchargement local : tous les fichiers sélectionnés sont prêts.
+    pub fn complete(&mut self) {
+        self.state = TorrentState::Completed;
+        self.availability = Availability::Available;
+        self.completion_on = Some(now());
+        self.error = None;
+        self.dlspeed = 0;
+        self.last_activity = now();
+    }
+
+    /// Mise en pause par l'utilisateur. Sans effet sur un torrent terminé
+    /// (renvoie `false`) ; un torrent en erreur garde son état d'erreur.
+    pub fn pause(&mut self) -> bool {
+        if self.state == TorrentState::Completed {
+            return false;
+        }
+        self.paused = true;
+        self.dlspeed = 0;
+        if self.state != TorrentState::Error {
+            self.state = TorrentState::Paused;
+        }
+        true
+    }
+
+    /// Reprise par l'utilisateur. Renvoie `false` si le torrent n'était pas en pause.
+    pub fn resume(&mut self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        self.paused = false;
+        if self.state == TorrentState::Paused {
+            if self.ad_ready && self.files_fetched {
+                self.queue();
+            } else {
+                self.wait_for_debrid();
+            }
+        }
+        true
+    }
+
+    /// Nouvelle tentative après une erreur de téléchargement local : les
+    /// fichiers complets sont conservés, les autres repartent en attente.
+    pub fn retry_download(&mut self) {
+        for f in self.files.iter_mut().filter(|f| f.selected) {
+            if f.size > 0 && f.downloaded >= f.size {
+                f.status = FileStatus::Done;
+            } else {
+                f.status = FileStatus::Pending;
+                f.error = None;
+            }
+        }
+        self.error = None;
+        self.dlspeed = 0;
+        self.availability = Availability::Available;
+        self.queue();
+    }
+
+    /// Nouvelle tentative de récupération de la liste des fichiers AllDebrid.
+    pub fn retry_file_listing(&mut self) {
+        self.error = None;
+        self.wait_for_debrid();
+    }
+
+    /// Le magnet a été relancé chez AllDebrid : préparation à reprendre de zéro.
+    pub fn restart_on_debrid(&mut self) {
+        self.ad_ready = false;
+        self.ad_status = "Queued".to_string();
+        self.ad_status_code = 0;
+        self.ad_downloaded = 0;
+        self.ad_speed = 0;
+        self.availability = Availability::DebridDownloading;
+        self.error = None;
+        self.retry_count = self.retry_count.saturating_add(1);
+        self.next_retry_at = None;
+        self.missing_ticks = 0;
+        self.wait_for_debrid();
+    }
+
+    // --- Suivi des fichiers --------------------------------------------------
+
+    /// Progression d'un fichier en cours de téléchargement.
+    pub fn record_file_progress(&mut self, idx: usize, written: u64) {
+        if let Some(f) = self.files.get_mut(idx) {
+            f.downloaded = written;
+        }
+        self.last_activity = now();
+    }
+
+    /// Changement de statut d'un fichier (début, fin de téléchargement…).
+    pub fn set_file_status(&mut self, idx: usize, status: FileStatus, downloaded: u64) {
+        if let Some(f) = self.files.get_mut(idx) {
+            f.status = status;
+            if downloaded > 0 || status == FileStatus::Done {
+                f.downloaded = downloaded;
+            }
+            f.error = None;
+        }
+        self.last_activity = now();
+    }
+
+    /// Taille d'un fichier découverte au téléchargement (Content-Length),
+    /// uniquement si elle était inconnue.
+    pub fn discover_file_size(&mut self, idx: usize, size: u64) {
+        if let Some(f) = self.files.get_mut(idx)
+            && f.size == 0
+        {
+            f.size = size;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -640,6 +952,387 @@ mod tests {
             }),
             "Téléchargement en cours"
         );
+    }
+
+    fn file(size: u64, downloaded: u64, selected: bool, status: FileStatus) -> TorrentFile {
+        TorrentFile {
+            size,
+            downloaded,
+            selected,
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refresh_totals_derives_sizes_from_files() {
+        // Sans fichiers : les tailles annoncées par AllDebrid sont conservées.
+        let mut t = Torrent {
+            total_size: 999,
+            downloaded: 12,
+            ..Default::default()
+        };
+        t.refresh_totals();
+        assert_eq!((t.size, t.total_size, t.downloaded), (0, 999, 12));
+
+        t.files = vec![
+            file(100, 40, true, FileStatus::Downloading),
+            file(50, 0, false, FileStatus::Skipped),
+        ];
+        t.refresh_totals();
+        assert_eq!((t.size, t.total_size, t.downloaded), (100, 150, 40));
+
+        // Aucune taille sélectionnée : repli sur la taille totale.
+        t.files[0].selected = false;
+        t.refresh_totals();
+        assert_eq!(t.size, 150);
+
+        // Tailles inconnues : la taille totale précédente est conservée.
+        t.files = vec![file(0, 25, true, FileStatus::Downloading)];
+        t.refresh_totals();
+        assert_eq!((t.size, t.total_size, t.downloaded), (150, 150, 25));
+
+        // Terminé : les octets téléchargés valent la taille sélectionnée.
+        t.files = vec![file(100, 90, true, FileStatus::Done)];
+        t.state = TorrentState::Completed;
+        t.refresh_totals();
+        assert_eq!((t.size, t.downloaded), (100, 100));
+    }
+
+    #[test]
+    fn recover_after_restart_requeues_interrupted_downloads() {
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            dlspeed: 10,
+            files: vec![file(10, 5, true, FileStatus::Downloading)],
+            ..Default::default()
+        };
+        t.recover_after_restart();
+        assert_eq!(t.state, TorrentState::Queued);
+        assert_eq!(t.dlspeed, 0);
+        assert_eq!(t.files[0].status, FileStatus::Pending);
+
+        let mut paused = Torrent {
+            state: TorrentState::Downloading,
+            paused: true,
+            ..Default::default()
+        };
+        paused.recover_after_restart();
+        assert_eq!(paused.state, TorrentState::Paused);
+
+        let mut done = Torrent {
+            state: TorrentState::Completed,
+            ..Default::default()
+        };
+        done.recover_after_restart();
+        assert_eq!(done.state, TorrentState::Completed);
+    }
+
+    #[test]
+    fn failures_set_error_and_availability() {
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            availability: Availability::Available,
+            dlspeed: 100,
+            files: vec![
+                file(10, 5, true, FileStatus::Downloading),
+                file(10, 10, true, FileStatus::Done),
+            ],
+            ..Default::default()
+        };
+        t.fail("boom");
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.error.as_deref(), Some("boom"));
+        assert_eq!(t.availability, Availability::Available);
+        assert_eq!(t.dlspeed, 0);
+        assert_eq!(t.files[0].status, FileStatus::Pending);
+        assert_eq!(t.files[1].status, FileStatus::Done);
+
+        let mut t = Torrent::default();
+        t.mark_unavailable("absent");
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Unavailable);
+
+        let mut t = Torrent::default();
+        t.reject("refusé");
+        assert_eq!(t.availability, Availability::Error);
+        assert_eq!(t.ad_status, "Erreur");
+        assert_eq!(t.error.as_deref(), Some("refusé"));
+    }
+
+    #[test]
+    fn debrid_failed_schedules_retry_only_when_unavailable_and_running() {
+        let mut t = Torrent::default();
+        t.debrid_failed("pas de pair", true, Some(42));
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Unavailable);
+        assert_eq!(t.next_retry_at, Some(42));
+
+        let mut t = Torrent::default();
+        t.debrid_failed("interne", false, Some(42));
+        assert_eq!(t.availability, Availability::Error);
+        assert_eq!(t.next_retry_at, None);
+
+        let mut t = Torrent {
+            paused: true,
+            ..Default::default()
+        };
+        t.debrid_failed("pas de pair", true, Some(42));
+        assert_eq!(t.next_retry_at, None);
+
+        let mut t = Torrent::default();
+        t.debrid_failed("pas de pair", true, None);
+        assert_eq!(t.next_retry_at, None);
+    }
+
+    #[test]
+    fn missing_tick_marks_unavailable_on_third_tick_unless_ready() {
+        let mut t = Torrent {
+            state: TorrentState::Fetching,
+            ..Default::default()
+        };
+        assert!(!t.missing_tick());
+        assert!(!t.missing_tick());
+        assert!(t.missing_tick());
+        assert_eq!(t.state, TorrentState::Error);
+        assert_eq!(t.availability, Availability::Unavailable);
+        assert_eq!(t.ad_status, "Introuvable");
+        assert_eq!(t.ad_status_code, 15);
+        // Déjà en erreur : plus de nouvelle transition.
+        assert!(!t.missing_tick());
+        assert_eq!(t.missing_ticks, 4);
+
+        let mut ready = Torrent {
+            state: TorrentState::Fetching,
+            ad_ready: true,
+            missing_ticks: 5,
+            ..Default::default()
+        };
+        assert!(!ready.missing_tick());
+        assert_eq!(ready.state, TorrentState::Fetching);
+    }
+
+    #[test]
+    fn debrid_progress_transitions_respect_pause_and_completion() {
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            error: Some("x".into()),
+            ..Default::default()
+        };
+        t.debrid_downloading();
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert_eq!(t.availability, Availability::DebridDownloading);
+        assert!(t.error.is_none());
+
+        let mut paused = Torrent {
+            state: TorrentState::Paused,
+            paused: true,
+            ..Default::default()
+        };
+        paused.debrid_downloading();
+        assert_eq!(paused.state, TorrentState::Paused);
+        assert!(paused.debrid_ready());
+        assert_eq!(paused.state, TorrentState::Paused);
+        assert!(paused.ad_ready);
+        assert!(paused.ready_on.is_some());
+        assert_eq!(paused.availability, Availability::Available);
+        // Déjà prêt : pas de nouvelle annonce.
+        assert!(!paused.debrid_ready());
+
+        // Un torrent en erreur mais marqué en pause repasse en pause.
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            paused: true,
+            ..Default::default()
+        };
+        t.debrid_ready();
+        assert_eq!(t.state, TorrentState::Paused);
+
+        let mut done = Torrent {
+            state: TorrentState::Completed,
+            ..Default::default()
+        };
+        done.debrid_ready();
+        done.debrid_downloading();
+        assert_eq!(done.state, TorrentState::Completed);
+    }
+
+    #[test]
+    fn files_ready_then_start_then_complete() {
+        let mut t = Torrent {
+            state: TorrentState::Fetching,
+            ad_ready: true,
+            error: Some("old".into()),
+            downloaded: 7,
+            ..Default::default()
+        };
+        assert!(!t.start_downloading());
+        t.files_ready(
+            vec![file(100, 0, true, FileStatus::Pending)],
+            "/dl/x".into(),
+            "/dl/x/a".into(),
+        );
+        assert_eq!(t.state, TorrentState::Queued);
+        assert!(t.files_fetched);
+        assert_eq!(t.base_dir, "/dl/x");
+        assert_eq!(t.content_path, "/dl/x/a");
+        assert_eq!(t.availability, Availability::Available);
+        assert!(t.error.is_none());
+        assert_eq!(t.downloaded, 0);
+
+        assert!(t.can_start());
+        t.dlspeed = 5;
+        assert!(t.start_downloading());
+        assert_eq!(t.state, TorrentState::Downloading);
+        assert_eq!(t.dlspeed, 0);
+        assert!(t.last_activity > 0);
+        // Déjà démarré : refusé.
+        assert!(!t.start_downloading());
+
+        t.set_file_status(0, FileStatus::Done, 100);
+        assert!(t.all_selected_done());
+        t.complete();
+        assert_eq!(t.state, TorrentState::Completed);
+        assert!(t.completion_on.is_some());
+        assert_eq!(t.availability, Availability::Available);
+
+        let mut paused = Torrent {
+            paused: true,
+            ..Default::default()
+        };
+        paused.files_ready(Vec::new(), String::new(), String::new());
+        assert_eq!(paused.state, TorrentState::Paused);
+        assert!(!paused.start_downloading());
+    }
+
+    #[test]
+    fn pause_and_resume_rules() {
+        let mut done = Torrent {
+            state: TorrentState::Completed,
+            ..Default::default()
+        };
+        assert!(!done.pause());
+        assert!(!done.paused);
+
+        let mut err = Torrent {
+            state: TorrentState::Error,
+            ..Default::default()
+        };
+        assert!(err.pause());
+        assert!(err.paused);
+        assert_eq!(err.state, TorrentState::Error);
+        assert!(err.resume());
+        assert_eq!(err.state, TorrentState::Error);
+        assert!(!err.resume());
+
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            dlspeed: 9,
+            ad_ready: true,
+            files_fetched: true,
+            ..Default::default()
+        };
+        assert!(t.pause());
+        assert_eq!(t.state, TorrentState::Paused);
+        assert_eq!(t.dlspeed, 0);
+        assert!(t.resume());
+        assert_eq!(t.state, TorrentState::Queued);
+
+        let mut cloud = Torrent {
+            state: TorrentState::Fetching,
+            ..Default::default()
+        };
+        cloud.pause();
+        cloud.resume();
+        assert_eq!(cloud.state, TorrentState::Fetching);
+    }
+
+    #[test]
+    fn retry_transitions() {
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            error: Some("x".into()),
+            dlspeed: 3,
+            files: vec![
+                file(10, 10, true, FileStatus::Error),
+                TorrentFile {
+                    error: Some("e".into()),
+                    ..file(10, 3, true, FileStatus::Error)
+                },
+                file(10, 0, false, FileStatus::Skipped),
+            ],
+            ..Default::default()
+        };
+        t.retry_download();
+        assert_eq!(t.state, TorrentState::Queued);
+        assert_eq!(t.availability, Availability::Available);
+        assert!(t.error.is_none());
+        assert_eq!(t.files[0].status, FileStatus::Done);
+        assert_eq!(t.files[1].status, FileStatus::Pending);
+        assert!(t.files[1].error.is_none());
+        assert_eq!(t.files[2].status, FileStatus::Skipped);
+
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            paused: true,
+            error: Some("x".into()),
+            ..Default::default()
+        };
+        t.retry_file_listing();
+        assert_eq!(t.state, TorrentState::Paused);
+        assert!(t.error.is_none());
+
+        let mut t = Torrent {
+            state: TorrentState::Error,
+            ad_ready: true,
+            ad_downloaded: 5,
+            ad_speed: 5,
+            missing_ticks: 2,
+            next_retry_at: Some(1),
+            retry_count: 1,
+            ..Default::default()
+        };
+        t.restart_on_debrid();
+        assert_eq!(t.state, TorrentState::Fetching);
+        assert!(!t.ad_ready);
+        assert_eq!(t.ad_status, "Queued");
+        assert_eq!(t.ad_status_code, 0);
+        assert_eq!((t.ad_downloaded, t.ad_speed, t.missing_ticks), (0, 0, 0));
+        assert_eq!(t.availability, Availability::DebridDownloading);
+        assert_eq!(t.retry_count, 2);
+        assert!(t.next_retry_at.is_none());
+    }
+
+    #[test]
+    fn extraction_and_file_tracking() {
+        let mut t = Torrent {
+            state: TorrentState::Downloading,
+            total_size: 500,
+            files: vec![file(0, 0, true, FileStatus::Pending)],
+            ..Default::default()
+        };
+        t.discover_file_size(0, 300);
+        assert_eq!(t.files[0].size, 300);
+        // Une taille déjà connue n'est pas écrasée ; un index invalide est ignoré.
+        t.discover_file_size(0, 999);
+        t.discover_file_size(5, 1);
+        assert_eq!(t.files[0].size, 300);
+
+        t.set_file_status(0, FileStatus::Downloading, 0);
+        assert_eq!(t.files[0].downloaded, 0);
+        t.record_file_progress(0, 120);
+        assert_eq!(t.files[0].downloaded, 120);
+        t.set_file_status(0, FileStatus::Done, 300);
+        assert_eq!(t.files[0].downloaded, 300);
+
+        t.start_extraction();
+        assert_eq!(t.state, TorrentState::Downloading);
+        assert!(t.is_extracting());
+        t.replace_with_extracted(vec![file(0, 0, true, FileStatus::Done)], "/dl".into());
+        t.refresh_totals();
+        // Extraction de fichiers vides : les tailles retombent à zéro.
+        assert_eq!((t.size, t.total_size), (0, 0));
+        assert_eq!(t.content_path, "/dl");
     }
 
     #[test]
