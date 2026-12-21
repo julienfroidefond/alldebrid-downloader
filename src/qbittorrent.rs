@@ -1,6 +1,6 @@
 use crate::auth::cookie_value;
-use crate::config::{ConfigError, ConfigPatch, constant_time_eq};
-use crate::model::{Availability, FileStatus, Torrent, TorrentState, now};
+use crate::config::{ConfigError, ConfigPatch, constant_time_eq, normalize_tags};
+use crate::model::{Availability, FileStatus, Torrent, TorrentFile, TorrentState, now};
 use crate::ops::{self, AddOptions};
 use crate::state::AppState;
 use axum::body::to_bytes;
@@ -11,6 +11,7 @@ use axum::{Form, Json};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 const APP_VERSION: &str = "v4.6.7";
@@ -71,17 +72,142 @@ fn split_hashes(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// Réponse d'erreur texte (statut + message), au format qBittorrent.
+fn err_text(status: StatusCode, body: &'static str) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// Réponse qBittorrent pour un hash inconnu (`files`, `properties`, `trackers`).
+fn hash_not_found() -> Response {
+    err_text(StatusCode::NOT_FOUND, "Torrent hash was not found")
+}
+
+/// ETA « inconnue » selon la convention qBittorrent (100 jours).
+const ETA_UNKNOWN: i64 = 8_640_000;
+
+/// ETA exposée aux clients.
+///
+/// Pendant la phase cloud (préparation AllDebrid), aucun octet n'arrive
+/// localement : `dlspeed` reste à 0, `progress` à 0 et l'ETA est inconnue
+/// (8640000, convention qBittorrent). On n'invente ni progression ni vitesse
+/// locales à partir de l'avancement AllDebrid, qui n'est pas le téléchargement
+/// vers le disque attendu par les *arr ; l'activité cloud est en revanche prise
+/// en compte par le filtre `active` (voir [`is_active`]).
+fn qbit_eta(t: &Torrent) -> i64 {
+    t.eta_seconds().map(|e| e as i64).unwrap_or(ETA_UNKNOWN)
+}
+
+/// Ratio de partage rapporté (identique dans `info` et `properties`).
+///
+/// Les téléchargements débridés ne sont jamais partagés : une fois terminé, le
+/// ratio est déclaré atteint (1.0) pour que Sonarr/Radarr autorisent le
+/// nettoyage après import.
+fn share_ratio(t: &Torrent) -> f64 {
+    if t.state == TorrentState::Completed {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Dossier racine du contenu, comme `root_path` de qBittorrent : vide tant que
+/// la liste des fichiers est inconnue ou pour un fichier unique sans dossier,
+/// sinon le dossier de contenu réel.
+fn root_path(t: &Torrent) -> &str {
+    let single_root_file = t.files.len() == 1
+        && !t.files[0].rel_path.contains('/')
+        && (t.base_dir.is_empty() || t.base_dir == t.save_path);
+    if t.files.is_empty() || single_root_file {
+        ""
+    } else {
+        t.effective_content_path()
+    }
+}
+
+/// Chemin d'un fichier relatif à `save_path`, tel qu'il est réellement écrit
+/// sur disque (`base_dir/rel_path`, `rel_path` étant déjà assaini).
+fn file_path_on_disk(t: &Torrent, f: &TorrentFile) -> String {
+    let rel = if f.rel_path.is_empty() {
+        f.name.as_str()
+    } else {
+        f.rel_path.as_str()
+    };
+    if t.base_dir.is_empty() {
+        return rel.to_string();
+    }
+    match Path::new(&t.base_dir).strip_prefix(Path::new(&t.save_path)) {
+        Ok(prefix) if !prefix.as_os_str().is_empty() => {
+            format!("{}/{rel}", prefix.to_string_lossy())
+        }
+        _ => rel.to_string(),
+    }
+}
+
+/// Liste des tags d'un torrent (chaîne « a, b »).
+fn torrent_tags(t: &Torrent) -> impl Iterator<Item = &str> {
+    t.tags.split(',').map(str::trim).filter(|x| !x.is_empty())
+}
+
+/// Tags connus : union triée des tags portés par les torrents (il n'existe
+/// pas de registre de tags indépendant des torrents).
+fn known_tags(torrents: &[Torrent]) -> Vec<String> {
+    let set: std::collections::BTreeSet<&str> = torrents.iter().flat_map(torrent_tags).collect();
+    set.into_iter().map(str::to_string).collect()
+}
+
+/// Découpe un paramètre `tags` (séparé par des virgules).
+fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Torrent « actif » au sens qBittorrent (transfert en cours). La phase cloud
+/// compte comme active quand AllDebrid télécharge réellement (vitesse cloud
+/// non nulle), même si rien n'arrive encore localement ; une progression cloud
+/// figée (sans vitesse) est un blocage, pas une activité.
+fn is_active(t: &Torrent) -> bool {
+    if t.dlspeed > 0 || t.state == TorrentState::Downloading {
+        return true;
+    }
+    t.state == TorrentState::Fetching && !t.ad_ready && t.ad_speed > 0
+}
+
+/// Filtre `torrents/info?filter=` (noms v4 et v5). Un nom inconnu ne filtre
+/// rien, comme qBittorrent.
+fn matches_filter(t: &Torrent, filter: &str) -> bool {
+    let state = t.qbit_state();
+    match filter {
+        "downloading" => matches!(t.state, TorrentState::Downloading | TorrentState::Fetching),
+        "seeding" | "uploading" | "completed" => t.state == TorrentState::Completed,
+        "paused" | "stopped" => matches!(state, "pausedDL" | "pausedUP"),
+        "resumed" | "running" => !matches!(state, "pausedDL" | "pausedUP"),
+        "active" => is_active(t),
+        "inactive" => !is_active(t),
+        "stalled" => matches!(state, "stalledDL" | "stalledUP"),
+        "stalled_downloading" => state == "stalledDL",
+        "stalled_uploading" => state == "stalledUP",
+        // Aucune vérification de pièces ni déplacement de données ici.
+        "checking" | "moving" => false,
+        "errored" => t.state == TorrentState::Error,
+        _ => true,
+    }
+}
+
 fn torrent_to_qbit(t: &Torrent) -> Value {
     let size = t.effective_size();
     let progress = t.progress();
     let downloaded = t.effective_downloaded();
-    let ratio = if t.state == TorrentState::Completed {
-        1.0
-    } else {
-        0.0
-    };
+    let ratio = share_ratio(t);
     let amount_left = size.saturating_sub(downloaded);
-    let eta = t.eta_seconds().map(|e| e as i64).unwrap_or(8640000);
+    let eta = qbit_eta(t);
     let now_ts = now();
     let availability = match t.availability {
         Availability::Available => 1.0,
@@ -123,7 +249,9 @@ fn torrent_to_qbit(t: &Torrent) -> Value {
         "alt_speed": false,
         "last_activity": t.last_activity,
         "content_path": t.effective_content_path(),
-        "root_path": &t.save_path,
+        "root_path": root_path(t),
+        // Pas de dossier de téléchargement temporaire (`temp_path_enabled` = false).
+        "download_path": "",
         "amount_left": amount_left,
         "auto_tmm": false,
         "availability": availability,
@@ -364,7 +492,17 @@ pub async fn set_preferences(
         Ok(changes) => changes,
         Err(e) => {
             state.log("ERROR", e.to_string());
-            return ok_text("Ok.");
+            // Préférences non appliquées : ne jamais répondre « Ok. ».
+            return match e {
+                ConfigError::MissingCategory => {
+                    err_text(StatusCode::BAD_REQUEST, "Invalid preferences")
+                }
+                // Erreurs internes (persistance, hachage…).
+                _ => err_text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to save preferences",
+                ),
+            };
         }
     };
     // Comme côté interface web : un changement d'identifiant révoque toutes les
@@ -417,16 +555,7 @@ pub async fn torrents_info(
         }
     }
     let filter = q.get("filter").map(|s| s.as_str()).unwrap_or("all");
-    list.retain(|t| match filter {
-        "downloading" => matches!(t.state, TorrentState::Downloading | TorrentState::Fetching),
-        "seeding" | "completed" => t.state == TorrentState::Completed,
-        "paused" => t.state == TorrentState::Paused,
-        "active" => t.state == TorrentState::Downloading,
-        "inactive" => !matches!(t.state, TorrentState::Downloading | TorrentState::Fetching),
-        "errored" => t.state == TorrentState::Error,
-        "stalled" => false,
-        _ => true,
-    });
+    list.retain(|t| matches_filter(t, filter));
 
     let sort = q.get("sort").map(|s| s.as_str()).unwrap_or("added_on");
     let reverse = q
@@ -436,7 +565,8 @@ pub async fn torrents_info(
     list.sort_by(|a, b| {
         let ord = match sort {
             "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-            "size" => a.size.cmp(&b.size),
+            // Même valeur que le champ `size` sérialisé.
+            "size" => a.effective_size().cmp(&b.effective_size()),
             "progress" => a
                 .progress()
                 .partial_cmp(&b.progress())
@@ -575,6 +705,37 @@ pub async fn torrents_add(State(state): State<Arc<AppState>>, request: Request) 
         }
     }
 
+    // Comme qBittorrent : une catégorie inconnue est créée (chemin vide, donc
+    // `default_save_path/<catégorie>`) ; si la création échoue, le torrent est
+    // ajouté sans catégorie.
+    let mut category = category.trim().to_string();
+    if !category.is_empty()
+        && (!urls.is_empty() || !files.is_empty())
+        && !state
+            .config
+            .read(|cfg| cfg.categories.contains_key(&category))
+            .await
+    {
+        match state.config.set_category(&category, "").await {
+            Ok(name) => {
+                state.torrents.touch();
+                state.log(
+                    "INFO",
+                    format!("API qBittorrent : catégorie créée à l'ajout : {name}"),
+                );
+            }
+            Err(e) => {
+                state.log(
+                    "ERROR",
+                    format!(
+                        "API qBittorrent : création de la catégorie « {category} » impossible : {e}"
+                    ),
+                );
+                category.clear();
+            }
+        }
+    }
+
     let base_opts = AddOptions {
         category: category.clone(),
         tags: tags.clone(),
@@ -666,8 +827,181 @@ pub async fn torrents_set_category(
         .unwrap_or_default()
         .trim()
         .to_string();
-    if !hashes.is_empty() {
-        ops::set_category(&state, &hashes, &category).await;
+    match ops::set_category(&state, &hashes, &category).await {
+        Ok(()) => ok_text("Ok."),
+        // Même réponse que qBittorrent pour une catégorie inexistante.
+        Err(ops::UnknownCategory) => err_text(StatusCode::CONFLICT, "Incorrect category name"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions qBittorrent sans équivalent débridé
+//
+// Les *arr appellent ces routes ; plutôt qu'un 404, on répond comme
+// qBittorrent. Quand l'action demandée changerait réellement un état que
+// l'appelant relira, on refuse explicitement (409) au lieu de simuler un succès.
+// ---------------------------------------------------------------------------
+
+fn form_flag(form: &HashMap<String, String>, key: &str) -> bool {
+    form.get(key)
+        .map(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// `topPrio`, `bottomPrio`, `increasePrio`, `decreasePrio` : la file n'est pas
+/// réordonnable. qBittorrent répond 409 quand la file est indisponible, cas que
+/// Sonarr/Radarr ignorent proprement.
+pub async fn torrents_queue_prio() -> Response {
+    err_text(
+        StatusCode::CONFLICT,
+        "Torrent queue reordering is not supported",
+    )
+}
+
+/// `setForceStart` : le démarrage forcé (hors limites de file) n'existe pas ;
+/// `value=false` correspond déjà à l'état réel.
+pub async fn torrents_set_force_start(Form(form): Form<HashMap<String, String>>) -> Response {
+    if form_flag(&form, "value") {
+        err_text(StatusCode::CONFLICT, "Force start is not supported")
+    } else {
+        ok_text("Ok.")
+    }
+}
+
+/// `setSuperSeeding` : aucun partage n'a lieu ; seul `value=false` est vrai.
+pub async fn torrents_set_super_seeding(Form(form): Form<HashMap<String, String>>) -> Response {
+    if form_flag(&form, "value") {
+        err_text(StatusCode::CONFLICT, "Super seeding is not supported")
+    } else {
+        ok_text("Ok.")
+    }
+}
+
+/// `setAutoManagement` : la gestion automatique (auto_tmm) n'existe pas ;
+/// seul `enable=false` correspond à l'état réel.
+pub async fn torrents_set_auto_management(Form(form): Form<HashMap<String, String>>) -> Response {
+    if form_flag(&form, "enable") {
+        err_text(
+            StatusCode::CONFLICT,
+            "Automatic torrent management is not supported",
+        )
+    } else {
+        ok_text("Ok.")
+    }
+}
+
+/// `setShareLimits` : les torrents ne sont jamais partagés et le ratio est
+/// déclaré atteint dès la fin du téléchargement : toute limite est déjà
+/// satisfaite, l'accepter ne masque aucun écart.
+pub async fn torrents_set_share_limits() -> Response {
+    ok_text("Ok.")
+}
+
+/// `setLocation` : déplacer des données n'est pas pris en charge ; refus
+/// explicite plutôt qu'un succès qui laisserait `save_path` inchangé.
+pub async fn torrents_set_location(Form(form): Form<HashMap<String, String>>) -> Response {
+    let location = form.get("location").map(|s| s.trim()).unwrap_or_default();
+    if location.is_empty() {
+        return err_text(StatusCode::BAD_REQUEST, "Save path cannot be empty");
+    }
+    err_text(
+        StatusCode::CONFLICT,
+        "Changing torrent location is not supported",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+/// `torrents/tags` : tags connus (portés par au moins un torrent).
+pub async fn tags(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let torrents = state.torrents.list().await;
+    Json(json!(known_tags(&torrents)))
+}
+
+pub async fn add_tags(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
+    let added = parse_tags(form.get("tags").map(|s| s.as_str()).unwrap_or(""));
+    if added.is_empty() {
+        return ok_text("Ok.");
+    }
+    let list = ops::resolve_hashes(&state, &hashes).await;
+    let extra = added.join(",");
+    state
+        .torrents
+        .update_many(&list, |t| {
+            let next = normalize_tags(&format!("{},{extra}", t.tags));
+            if next == t.tags {
+                return false;
+            }
+            t.tags = next;
+            true
+        })
+        .await;
+    ok_text("Ok.")
+}
+
+/// `removeTags` : retire les tags listés, ou tous les tags si la liste est vide
+/// (comportement qBittorrent).
+pub async fn remove_tags(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let hashes = split_hashes(form.get("hashes").map(|s| s.as_str()).unwrap_or(""));
+    let removed = parse_tags(form.get("tags").map(|s| s.as_str()).unwrap_or(""));
+    let list = ops::resolve_hashes(&state, &hashes).await;
+    strip_tags(&state, &list, &removed).await;
+    ok_text("Ok.")
+}
+
+/// Retire des tags des torrents désignés (tous les tags si `removed` est vide).
+async fn strip_tags(state: &Arc<AppState>, hashes: &[String], removed: &[String]) {
+    state
+        .torrents
+        .update_many(hashes, |t| {
+            let next = if removed.is_empty() {
+                String::new()
+            } else {
+                normalize_tags(
+                    &torrent_tags(t)
+                        .filter(|tag| !removed.iter().any(|r| r == tag))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            };
+            if next == t.tags {
+                return false;
+            }
+            t.tags = next;
+            true
+        })
+        .await;
+}
+
+/// `createTags` : il n'existe pas de registre de tags indépendant des
+/// torrents (un tag existe tant qu'un torrent le porte) ; un tag créé seul
+/// n'apparaîtrait pas dans `torrents/tags`, d'où un refus explicite.
+/// `addTags` crée implicitement les tags, comme qBittorrent.
+pub async fn create_tags() -> Response {
+    err_text(
+        StatusCode::CONFLICT,
+        "Standalone tags are not supported, use addTags",
+    )
+}
+
+/// `deleteTags` : retire les tags listés de tous les torrents.
+pub async fn delete_tags(
+    State(state): State<Arc<AppState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let removed = parse_tags(form.get("tags").map(|s| s.as_str()).unwrap_or(""));
+    if !removed.is_empty() {
+        let all = state.torrents.hashes().await;
+        strip_tags(&state, &all, &removed).await;
     }
     ok_text("Ok.")
 }
@@ -675,13 +1009,13 @@ pub async fn torrents_set_category(
 pub async fn torrents_files(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
     let hash = q
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
     let Some(t) = state.torrents.get(&hash).await else {
-        return Json(json!([]));
+        return hash_not_found();
     };
     let files: Vec<Value> = t
         .files
@@ -697,7 +1031,8 @@ pub async fn torrents_files(
             };
             json!({
                 "index": i,
-                "name": &f.name,
+                // Chemin réellement écrit sur disque (assaini), relatif à `save_path`.
+                "name": file_path_on_disk(&t, f),
                 "size": f.size,
                 "progress": progress,
                 "priority": if f.selected { 1 } else { 0 },
@@ -707,7 +1042,7 @@ pub async fn torrents_files(
             })
         })
         .collect();
-    Json(Value::Array(files))
+    Json(Value::Array(files)).into_response()
 }
 
 pub async fn torrents_properties(
@@ -719,7 +1054,7 @@ pub async fn torrents_properties(
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
     let Some(t) = state.torrents.get(&hash).await else {
-        return (StatusCode::NOT_FOUND, "Torrent not found").into_response();
+        return hash_not_found();
     };
     let size = t.effective_size();
     let progress = t.progress();
@@ -731,7 +1066,8 @@ pub async fn torrents_properties(
         "infohash_v2": "",
         "name": &t.name,
         "save_path": &t.save_path,
-        "download_path": &t.save_path,
+        // Pas de dossier de téléchargement temporaire (`temp_path_enabled` = false).
+        "download_path": "",
         "comment": "",
         "created_by": "",
         "creation_date": t.added_on,
@@ -750,10 +1086,10 @@ pub async fn torrents_properties(
         "dl_speed_avg": t.dlspeed,
         "up_speed": 0,
         "up_speed_avg": 0,
-        "eta": t.eta_seconds().map(|e| e as i64).unwrap_or(8640000),
+        "eta": qbit_eta(&t),
         "time_elapsed": (now_ts - t.added_on).max(0),
         "seeding_time": 0,
-        "share_ratio": 0.0,
+        "share_ratio": share_ratio(&t),
         "nb_connections": 1,
         "nb_connections_limit": 100,
         "peers": t.seeders.unwrap_or(0),
@@ -772,13 +1108,13 @@ pub async fn torrents_properties(
 pub async fn torrents_trackers(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
     let hash = q
         .get("hash")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
     let Some(t) = state.torrents.get(&hash).await else {
-        return Json(json!([]));
+        return hash_not_found();
     };
     let mut trackers: Vec<Value> = Vec::new();
     if !t.tracker.is_empty() {
@@ -809,7 +1145,7 @@ pub async fn torrents_trackers(
             "msg": msg
         }));
     }
-    Json(Value::Array(trackers))
+    Json(Value::Array(trackers)).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -818,19 +1154,23 @@ pub async fn torrents_trackers(
 
 pub async fn categories(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cfg = state.config.get().await;
-    let mut map = serde_json::Map::new();
-    for (name, cat) in &cfg.categories {
-        map.insert(
-            name.clone(),
-            json!({"name": name, "savePath": cat.save_path}),
-        );
-    }
-    // Catégorie racine implicite comme qBittorrent.
-    map.insert(
-        "__root__".to_string(),
-        json!({"name": "__root__", "savePath": cfg.default_save_path}),
-    );
-    Json(Value::Object(map))
+    Json(Value::Object(categories_map(&cfg)))
+}
+
+/// Catégories au format qBittorrent, avec le dossier réellement utilisé
+/// (`default_save_path/<catégorie>` quand aucun chemin n'est configuré).
+/// qBittorrent n'expose pas de catégorie racine : seules les catégories
+/// configurées sont listées.
+fn categories_map(cfg: &crate::config::Config) -> serde_json::Map<String, Value> {
+    cfg.categories
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                json!({"name": name, "savePath": cfg.category_save_path(name)}),
+            )
+        })
+        .collect()
 }
 
 pub async fn create_category(
@@ -897,18 +1237,17 @@ pub async fn remove_categories(
 // Transfert / Sync
 // ---------------------------------------------------------------------------
 
-fn transfer_info_value(state: &AppState, torrents: &[Torrent]) -> Value {
-    let _ = state;
+fn transfer_info_value(torrents: &[Torrent]) -> Value {
     let dl_speed: u64 = torrents
         .iter()
         .filter(|t| t.state == TorrentState::Downloading)
         .map(|t| t.dlspeed)
         .sum();
-    let dl_data: u64 = torrents
-        .iter()
-        .filter(|t| t.state == TorrentState::Downloading)
-        .map(|t| t.downloaded)
-        .sum();
+    // Volume cumulé : somme du champ `downloaded` exposé par `torrents/info`
+    // pour tous les torrents connus (pas seulement les actifs), donc
+    // non décroissant tant qu'aucun torrent n'est supprimé. Il n'existe pas de
+    // compteur de session distinct.
+    let dl_data: u64 = torrents.iter().map(Torrent::effective_downloaded).sum();
     json!({
         "dl_info_speed": dl_speed,
         "dl_info_data": dl_data,
@@ -927,7 +1266,7 @@ fn transfer_info_value(state: &AppState, torrents: &[Torrent]) -> Value {
 
 pub async fn transfer_info(State(state): State<Arc<AppState>>) -> Json<Value> {
     let torrents = state.torrents.list().await;
-    Json(transfer_info_value(&state, &torrents))
+    Json(transfer_info_value(&torrents))
 }
 
 pub async fn sync_maindata(
@@ -949,20 +1288,14 @@ pub async fn sync_maindata(
     for t in &torrents {
         torrents_map.insert(t.hash.clone(), torrent_to_qbit(t));
     }
-    let mut cats = serde_json::Map::new();
-    for (name, cat) in &cfg.categories {
-        cats.insert(
-            name.clone(),
-            json!({"name": name, "savePath": cat.save_path}),
-        );
-    }
-    let server_state = transfer_info_value(&state, &torrents);
+    let cats = categories_map(&cfg);
+    let server_state = transfer_info_value(&torrents);
     Json(json!({
         "rid": cur,
         "full_update": true,
         "torrents": torrents_map,
         "categories": cats,
-        "tags": [],
+        "tags": known_tags(&torrents),
         "server_state": server_state
     }))
 }
@@ -1385,11 +1718,13 @@ mod tests {
             ("filter=downloading", vec!["Alpha", "Beta"]),
             ("filter=seeding", vec!["Delta"]),
             ("filter=completed", vec!["Delta"]),
-            ("filter=paused", vec!["Epsilon"]),
+            // `paused` inclut `pausedUP` (torrents terminés), comme qBittorrent.
+            ("filter=paused", vec!["Delta", "Epsilon"]),
             ("filter=active", vec!["Alpha"]),
+            // `inactive` est le complément exact de `active`.
             (
                 "filter=inactive",
-                vec!["Delta", "Epsilon", "Eta", "Gamma", "Zeta"],
+                vec!["Beta", "Delta", "Epsilon", "Eta", "Gamma", "Zeta"],
             ),
             ("filter=errored", vec!["Eta", "Zeta"]),
             ("filter=stalled", vec![]),
@@ -1690,6 +2025,7 @@ mod tests {
             assert_eq!(body_text(resp).await, "Ok.");
         }
 
+        app.state.config.set_category("anime", "").await.unwrap();
         let resp = send(
             &router,
             post_form(
@@ -1827,7 +2163,7 @@ mod tests {
             get_req("/api/v2/torrents/files?hash=unknown", Some(&cookie)),
         )
         .await;
-        assert_eq!(body_json(resp).await.as_array().unwrap().len(), 0);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         let resp = send(
             &router,
@@ -1880,7 +2216,7 @@ mod tests {
             get_req("/api/v2/torrents/trackers?hash=unknown", Some(&cookie)),
         )
         .await;
-        assert_eq!(body_json(resp).await.as_array().unwrap().len(), 0);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1896,8 +2232,8 @@ mod tests {
         )
         .await;
         let cats = body_json(resp).await;
-        assert!(cats["__root__"]["savePath"].is_string());
-        assert!(cats.get("tv").is_none());
+        // Pas de catégorie racine factice : qBittorrent n'en expose pas.
+        assert_eq!(cats, json!({}));
 
         let tv_path = app.dir.child("tv").to_string_lossy().to_string();
         let resp = send(
@@ -2012,7 +2348,8 @@ mod tests {
         let resp = send(&router, get_req("/api/v2/transfer/info", Some(&cookie))).await;
         let info = body_json(resp).await;
         assert_eq!(info["dl_info_speed"], 700);
-        assert_eq!(info["dl_info_data"], 1800);
+        // Volume cumulé sur tous les torrents, terminés compris.
+        assert_eq!(info["dl_info_data"], 1500 + 300 + 9999);
         assert_eq!(info["up_info_speed"], 0);
         assert_eq!(info["connection_status"], "connected");
         assert_eq!(info["queueing"], true);
@@ -2119,6 +2456,540 @@ mod tests {
         let sync = maindata(rid).await;
         assert_ne!(sync["rid"].as_u64().unwrap(), rid);
         assert!(sync["categories"]["docs"].is_object());
+    }
+
+    /// Constat 1 : le `savePath` d'une catégorie sans dossier est le chemin
+    /// réellement utilisé (`default_save_path/<catégorie>`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn categories_expose_resolved_save_path() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let movies = app.dir.child("films").to_string_lossy().to_string();
+        app.state.config.set_category("tv", "").await.unwrap();
+        app.state
+            .config
+            .set_category("movies", &movies)
+            .await
+            .unwrap();
+        let cfg = app.state.config.get().await;
+        let tv_expected = cfg.resolve_save_path("tv", "");
+        assert!(tv_expected.ends_with("/tv"));
+
+        let cats = body_json(
+            send(
+                &router,
+                get_req("/api/v2/torrents/categories", Some(&cookie)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(cats["tv"]["savePath"], tv_expected.as_str());
+        assert_eq!(cats["movies"]["savePath"], movies.as_str());
+
+        let sync =
+            body_json(send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await).await;
+        assert_eq!(sync["categories"]["tv"]["savePath"], tv_expected.as_str());
+        assert_eq!(sync["categories"]["movies"]["savePath"], movies.as_str());
+    }
+
+    /// Constat 2 : routes appelées par les *arr, sans 404 ni succès trompeur.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn arr_routes_answer_without_misleading_success() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+        let hash = "e".repeat(40);
+        let mut t = torrent(&hash, "arr");
+        t.save_path = "/dl".into();
+        insert(&app, t).await;
+
+        let post = |path: &'static str, form: Vec<(&'static str, String)>| {
+            let router = router.clone();
+            let cookie = cookie.clone();
+            async move {
+                let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                send(&router, post_form(path, Some(&cookie), &form)).await
+            }
+        };
+        let hashes = || ("hashes", hash.clone());
+
+        for path in [
+            "/api/v2/torrents/topPrio",
+            "/api/v2/torrents/bottomPrio",
+            "/api/v2/torrents/increasePrio",
+            "/api/v2/torrents/decreasePrio",
+        ] {
+            let resp = post(path, vec![hashes()]).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "route {path}");
+        }
+        for (path, key) in [
+            ("/api/v2/torrents/setForceStart", "value"),
+            ("/api/v2/torrents/setSuperSeeding", "value"),
+            ("/api/v2/torrents/setAutoManagement", "enable"),
+        ] {
+            let resp = post(path, vec![hashes(), (key, "false".into())]).await;
+            assert_eq!(resp.status(), StatusCode::OK, "route {path} false");
+            assert_eq!(body_text(resp).await, "Ok.");
+            let resp = post(path, vec![hashes(), (key, "true".into())]).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "route {path} true");
+        }
+        let resp = post(
+            "/api/v2/torrents/setShareLimits",
+            vec![
+                hashes(),
+                ("ratioLimit", "1".into()),
+                ("seedingTimeLimit", "-1".into()),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = post(
+            "/api/v2/torrents/setLocation",
+            vec![hashes(), ("location", "/elsewhere".into())],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            app.state.torrents.get(&hash).await.unwrap().save_path,
+            "/dl"
+        );
+        let resp = post(
+            "/api/v2/torrents/setLocation",
+            vec![hashes(), ("location", " ".into())],
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = post("/api/v2/torrents/createTags", vec![("tags", "x".into())]).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    /// Constat 2 : `addTags` / `removeTags` / `deleteTags` modifient réellement
+    /// les tags, visibles dans `tags`, `info` et `sync/maindata`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tags_routes_really_update_torrent_tags() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+        let h1 = "1".repeat(40);
+        let h2 = "2".repeat(40);
+        let mut t1 = torrent(&h1, "one");
+        t1.tags = "sonarr".into();
+        insert(&app, t1).await;
+        insert(&app, torrent(&h2, "two")).await;
+        let tags_of = |h: &str| {
+            let state = app.state.clone();
+            let h = h.to_string();
+            async move { state.torrents.get(&h).await.unwrap().tags }
+        };
+
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/addTags",
+                Some(&cookie),
+                &[("hashes", &h1.to_uppercase()), ("tags", "a, b,sonarr")],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(tags_of(&h1).await, "sonarr, a, b");
+        assert_eq!(tags_of(&h2).await, "");
+
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/addTags",
+                Some(&cookie),
+                &[("hashes", "all"), ("tags", "c")],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(tags_of(&h2).await, "c");
+
+        let resp = send(&router, get_req("/api/v2/torrents/tags", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await, json!(["a", "b", "c", "sonarr"]));
+        let sync =
+            body_json(send(&router, get_req("/api/v2/sync/maindata", Some(&cookie))).await).await;
+        assert_eq!(sync["tags"], json!(["a", "b", "c", "sonarr"]));
+
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/removeTags",
+                Some(&cookie),
+                &[("hashes", &h1), ("tags", "a")],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(tags_of(&h1).await, "sonarr, b, c");
+
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/deleteTags",
+                Some(&cookie),
+                &[("tags", "c")],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(tags_of(&h1).await, "sonarr, b");
+        assert_eq!(tags_of(&h2).await, "");
+
+        // Sans liste de tags, `removeTags` retire tous les tags.
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/removeTags",
+                Some(&cookie),
+                &[("hashes", &h1)],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(tags_of(&h1).await, "");
+        let resp = send(&router, get_req("/api/v2/torrents/tags", Some(&cookie))).await;
+        assert_eq!(body_json(resp).await, json!([]));
+    }
+
+    /// Constat 3 : `setCategory` refuse une catégorie inconnue (409), accepte
+    /// `hashes=all` et les hashes en majuscules, et la chaîne vide retire la catégorie.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_category_validates_category_and_resolves_hashes() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+        let h1 = "a".repeat(40);
+        let h2 = "b".repeat(40);
+        insert(&app, torrent(&h1, "one")).await;
+        insert(&app, torrent(&h2, "two")).await;
+        let set = |hashes: String, category: &'static str| {
+            let router = router.clone();
+            let cookie = cookie.clone();
+            async move {
+                send(
+                    &router,
+                    post_form(
+                        "/api/v2/torrents/setCategory",
+                        Some(&cookie),
+                        &[("hashes", &hashes), ("category", category)],
+                    ),
+                )
+                .await
+            }
+        };
+        let category_of = |h: &str| {
+            let state = app.state.clone();
+            let h = h.to_string();
+            async move { state.torrents.get(&h).await.unwrap().category }
+        };
+
+        let resp = set(h1.clone(), "missing").await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(body_text(resp).await, "Incorrect category name");
+        assert_eq!(category_of(&h1).await, "");
+
+        app.state.config.set_category("tv", "").await.unwrap();
+        let resp = set(h1.to_uppercase(), "tv").await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(category_of(&h1).await, "tv");
+
+        let resp = set("all".into(), "tv").await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(category_of(&h2).await, "tv");
+
+        let resp = set("all".into(), "").await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        assert_eq!(category_of(&h1).await, "");
+        assert_eq!(category_of(&h2).await, "");
+    }
+
+    /// Constat 4 : une catégorie inconnue à l'ajout est créée (chemin vide).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn torrents_add_creates_unknown_category() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+        let rev = app.state.torrents.revision();
+
+        let magnet = format!("magnet:?xt=urn:btih:{}&dn=newcat", "5".repeat(40));
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/torrents/add",
+                Some(&cookie),
+                &[("urls", &magnet), ("category", "anime")],
+            ),
+        )
+        .await;
+        assert_eq!(body_text(resp).await, "Ok.");
+        let cfg = app.state.config.get().await;
+        assert_eq!(cfg.categories["anime"].save_path, "");
+        assert_ne!(app.state.torrents.revision(), rev);
+        let t = app.state.torrents.get(&"5".repeat(40)).await.unwrap();
+        assert_eq!(t.category, "anime");
+        assert_eq!(t.save_path, cfg.category_save_path("anime"));
+
+        let cats = body_json(
+            send(
+                &router,
+                get_req("/api/v2/torrents/categories", Some(&cookie)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(cats["anime"]["savePath"], t.save_path.as_str());
+    }
+
+    /// Constat 5 : mêmes valeurs d'un endpoint à l'autre (ratio, tri par taille).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoints_report_consistent_ratio_and_size_sort() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        let done_hash = "c".repeat(40);
+        let mut done = torrent(&done_hash, "done");
+        done.state = TorrentState::Completed;
+        done.size = 10;
+        insert(&app, done).await;
+        // Taille sélectionnée inconnue : la taille exposée est `total_size`.
+        let mut big = torrent(&"d".repeat(40), "big");
+        big.total_size = 1_000;
+        insert(&app, big).await;
+
+        let info =
+            body_json(send(&router, get_req("/api/v2/torrents/info", Some(&cookie))).await).await;
+        let props = body_json(
+            send(
+                &router,
+                get_req(
+                    &format!("/api/v2/torrents/properties?hash={done_hash}"),
+                    Some(&cookie),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(find(&info, &done_hash)["ratio"], 1.0);
+        assert_eq!(props["share_ratio"], find(&info, &done_hash)["ratio"]);
+
+        let sorted = body_json(
+            send(
+                &router,
+                get_req(
+                    "/api/v2/torrents/info?sort=size&reverse=true",
+                    Some(&cookie),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(sorted[0]["name"], "big");
+        assert_eq!(sorted[0]["size"], 1_000);
+    }
+
+    /// Constat 6 : filtres v4/v5 de `torrents/info`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn torrents_info_supports_v5_filters() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+        let h = |c: char| c.to_string().repeat(40);
+
+        let mut local = torrent(&h('1'), "Local");
+        local.state = TorrentState::Downloading;
+        local.dlspeed = 10;
+        insert(&app, local).await;
+        // Phase cloud : AllDebrid télécharge (vitesse cloud non nulle).
+        let mut cloud = torrent(&h('2'), "Cloud");
+        cloud.state = TorrentState::Fetching;
+        cloud.ad_speed = 500;
+        cloud.ad_downloaded = 100;
+        cloud.total_size = 1000;
+        insert(&app, cloud).await;
+        // Phase cloud bloquée : aucun seeder.
+        let mut stalled = torrent(&h('3'), "Stalled");
+        stalled.state = TorrentState::Fetching;
+        stalled.ad_status_code = 1;
+        stalled.seeders = Some(0);
+        insert(&app, stalled).await;
+        let mut paused = torrent(&h('4'), "Paused");
+        paused.state = TorrentState::Paused;
+        paused.paused = true;
+        insert(&app, paused).await;
+        let mut done = torrent(&h('5'), "Done");
+        done.state = TorrentState::Completed;
+        insert(&app, done).await;
+        let mut failed = torrent(&h('6'), "Failed");
+        failed.state = TorrentState::Error;
+        insert(&app, failed).await;
+
+        for (filter, expected) in [
+            ("stopped", vec!["Done", "Paused"]),
+            ("paused", vec!["Done", "Paused"]),
+            ("running", vec!["Cloud", "Failed", "Local", "Stalled"]),
+            ("resumed", vec!["Cloud", "Failed", "Local", "Stalled"]),
+            ("active", vec!["Cloud", "Local"]),
+            ("inactive", vec!["Done", "Failed", "Paused", "Stalled"]),
+            ("stalled", vec!["Stalled"]),
+            ("stalled_downloading", vec!["Stalled"]),
+            ("stalled_uploading", vec![]),
+            ("checking", vec![]),
+            ("moving", vec![]),
+            ("errored", vec!["Failed"]),
+            ("completed", vec!["Done"]),
+            ("seeding", vec!["Done"]),
+            ("uploading", vec!["Done"]),
+            ("downloading", vec!["Cloud", "Local", "Stalled"]),
+        ] {
+            let resp = send(
+                &router,
+                get_req(
+                    &format!("/api/v2/torrents/info?filter={filter}"),
+                    Some(&cookie),
+                ),
+            )
+            .await;
+            let mut names: Vec<String> = body_json(resp)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            names.sort();
+            assert_eq!(names, expected, "filtre {filter}");
+        }
+    }
+
+    /// Constat 7 : hash inconnu = 404 ; noms de fichiers = chemins réels sur
+    /// disque ; `root_path` / `download_path` cohérents avec les chemins réels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn files_and_paths_match_disk_layout() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        for ep in ["files", "properties", "trackers"] {
+            let resp = send(
+                &router,
+                get_req(
+                    &format!("/api/v2/torrents/{ep}?hash={}", "f".repeat(40)),
+                    Some(&cookie),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{ep}");
+            assert_eq!(body_text(resp).await, "Torrent hash was not found");
+        }
+
+        // Plusieurs fichiers sans dossier commun : écrits dans save_path/<nom>.
+        let multi_hash = "1".repeat(40);
+        let mut multi = torrent(&multi_hash, "Show: S01");
+        multi.save_path = "/dl".into();
+        multi.base_dir = "/dl/Show_ S01".into();
+        multi.content_path = "/dl/Show_ S01".into();
+        let mut f1 = file("ep:1.mkv", 10, 0, FileStatus::Pending, true);
+        f1.rel_path = "ep_1.mkv".into();
+        multi.files = vec![f1, file("ep2.mkv", 10, 0, FileStatus::Pending, true)];
+        insert(&app, multi).await;
+
+        // Fichier unique à la racine : pas de dossier racine.
+        let single_hash = "2".repeat(40);
+        let mut single = torrent(&single_hash, "movie");
+        single.save_path = "/dl".into();
+        single.base_dir = "/dl".into();
+        single.content_path = "/dl/movie.mkv".into();
+        single.files = vec![file("movie.mkv", 10, 0, FileStatus::Pending, true)];
+        insert(&app, single).await;
+
+        let files = body_json(
+            send(
+                &router,
+                get_req(
+                    &format!("/api/v2/torrents/files?hash={multi_hash}"),
+                    Some(&cookie),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(files[0]["name"], "Show_ S01/ep_1.mkv");
+        assert_eq!(files[1]["name"], "Show_ S01/ep2.mkv");
+
+        let info =
+            body_json(send(&router, get_req("/api/v2/torrents/info", Some(&cookie))).await).await;
+        let m = find(&info, &multi_hash);
+        assert_eq!(m["content_path"], "/dl/Show_ S01");
+        assert_eq!(m["root_path"], "/dl/Show_ S01");
+        assert_eq!(m["download_path"], "");
+        let s = find(&info, &single_hash);
+        assert_eq!(s["content_path"], "/dl/movie.mkv");
+        assert_eq!(s["root_path"], "");
+
+        let props = body_json(
+            send(
+                &router,
+                get_req(
+                    &format!("/api/v2/torrents/properties?hash={multi_hash}"),
+                    Some(&cookie),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(props["save_path"], "/dl");
+        assert_eq!(props["download_path"], "");
+    }
+
+    /// Constat 8 : un échec d'application des préférences n'est pas masqué.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_preferences_reports_persistence_failure() {
+        let mock = MockAd::start().await;
+        let app = TestApp::new(&mock).await;
+        let router = app.router();
+        let cookie = login(&router).await;
+
+        // Des déclencheurs refusant toute écriture de la configuration rendent la
+        // sauvegarde impossible, sans toucher aux sessions (même base SQLite).
+        let conn = rusqlite::Connection::open(app.dir.child("data.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER deny_config_insert BEFORE INSERT ON app_config
+                 BEGIN SELECT RAISE(FAIL, 'lecture seule'); END;
+             CREATE TRIGGER deny_config_update BEFORE UPDATE ON app_config
+                 BEGIN SELECT RAISE(FAIL, 'lecture seule'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let body = json!({"max_active_downloads": 9}).to_string();
+        let resp = send(
+            &router,
+            post_form(
+                "/api/v2/app/setPreferences",
+                Some(&cookie),
+                &[("json", &body)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_ne!(body_text(resp).await, "Ok.");
+        assert_ne!(app.state.config.get().await.max_concurrent_downloads, 9);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

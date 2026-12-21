@@ -472,7 +472,7 @@ pub async fn delete_torrents(state: &Arc<AppState>, hashes: &[String], delete_fi
 }
 
 /// Hashes visés par une opération groupée (`all` désigne tous les torrents).
-async fn resolve_hashes(state: &Arc<AppState>, hashes: &[String]) -> Vec<String> {
+pub async fn resolve_hashes(state: &Arc<AppState>, hashes: &[String]) -> Vec<String> {
     if hashes.iter().any(|h| h.trim().eq_ignore_ascii_case("all")) {
         state.torrents.hashes().await
     } else {
@@ -484,14 +484,38 @@ async fn resolve_hashes(state: &Arc<AppState>, hashes: &[String]) -> Vec<String>
     }
 }
 
-pub async fn set_category(state: &Arc<AppState>, hashes: &[String], category: &str) {
+/// Catégorie inconnue passée à [`set_category`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnknownCategory;
+
+/// Affecte une catégorie aux torrents désignés (`all` accepté). Comme
+/// qBittorrent, la catégorie doit exister ; la chaîne vide retire la catégorie.
+pub async fn set_category(
+    state: &Arc<AppState>,
+    hashes: &[String],
+    category: &str,
+) -> Result<(), UnknownCategory> {
+    let category = category.trim();
+    if !category.is_empty()
+        && !state
+            .config
+            .read(|cfg| cfg.categories.contains_key(category))
+            .await
+    {
+        return Err(UnknownCategory);
+    }
+    let list = resolve_hashes(state, hashes).await;
     state
         .torrents
-        .update_many(hashes, |t| {
+        .update_many(&list, |t| {
+            if t.category == category {
+                return false;
+            }
             t.category = category.to_string();
             true
         })
         .await;
+    Ok(())
 }
 
 pub async fn pause_torrents(state: &Arc<AppState>, hashes: &[String]) {

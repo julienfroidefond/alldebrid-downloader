@@ -492,6 +492,13 @@ impl Config {
         absolutize(&self.default_save_path)
     }
 
+    /// Dossier réellement utilisé pour une catégorie (sans chemin explicite) :
+    /// son chemin configuré, ou `default_save_path/<catégorie>` s'il est vide.
+    /// Même règle que [`Config::resolve_save_path`].
+    pub fn category_save_path(&self, name: &str) -> String {
+        self.resolve_save_path(name, "")
+    }
+
     pub fn verify_web_password(&self, password: &str) -> bool {
         if !self.web_password_hash.is_empty() {
             verify_password_hash(&self.web_password_hash, password)

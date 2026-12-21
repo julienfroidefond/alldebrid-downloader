@@ -82,6 +82,56 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
             "/api/v2/torrents/setCategory",
             post(qbittorrent::torrents_set_category),
         )
+        .route(
+            "/api/v2/torrents/topPrio",
+            post(qbittorrent::torrents_queue_prio),
+        )
+        .route(
+            "/api/v2/torrents/bottomPrio",
+            post(qbittorrent::torrents_queue_prio),
+        )
+        .route(
+            "/api/v2/torrents/increasePrio",
+            post(qbittorrent::torrents_queue_prio),
+        )
+        .route(
+            "/api/v2/torrents/decreasePrio",
+            post(qbittorrent::torrents_queue_prio),
+        )
+        .route(
+            "/api/v2/torrents/setForceStart",
+            post(qbittorrent::torrents_set_force_start),
+        )
+        .route(
+            "/api/v2/torrents/setShareLimits",
+            post(qbittorrent::torrents_set_share_limits),
+        )
+        .route(
+            "/api/v2/torrents/setSuperSeeding",
+            post(qbittorrent::torrents_set_super_seeding),
+        )
+        .route(
+            "/api/v2/torrents/setAutoManagement",
+            post(qbittorrent::torrents_set_auto_management),
+        )
+        .route(
+            "/api/v2/torrents/setLocation",
+            post(qbittorrent::torrents_set_location),
+        )
+        .route("/api/v2/torrents/tags", get(qbittorrent::tags))
+        .route("/api/v2/torrents/addTags", post(qbittorrent::add_tags))
+        .route(
+            "/api/v2/torrents/removeTags",
+            post(qbittorrent::remove_tags),
+        )
+        .route(
+            "/api/v2/torrents/createTags",
+            post(qbittorrent::create_tags),
+        )
+        .route(
+            "/api/v2/torrents/deleteTags",
+            post(qbittorrent::delete_tags),
+        )
         .route("/api/v2/torrents/files", get(qbittorrent::torrents_files))
         .route(
             "/api/v2/torrents/properties",
