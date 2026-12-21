@@ -40,7 +40,10 @@ ENV AD_LISTEN_ADDR=0.0.0.0
 RUN groupadd --system --gid 1000 app \
     && useradd --system --uid 1000 --gid 1000 --home-dir /app --no-create-home --shell /usr/sbin/nologin app \
     && mkdir -p /data /downloads \
-    && chown app:app /data /downloads
+    && chown app:app /data /downloads \
+    # Dossier par défaut (`./downloads` relatif à /app) : redirigé vers le volume
+    # /downloads, sinon non inscriptible en non-root et perdu à la recréation.
+    && ln -s /downloads /app/downloads
 USER 1000:1000
 EXPOSE 3000
 ENTRYPOINT ["/app/alldebrid-downloader"]
