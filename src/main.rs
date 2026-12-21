@@ -23,6 +23,7 @@ mod stats;
 mod storage;
 #[cfg(test)]
 mod test_support;
+mod torrent_info;
 mod torrent_store;
 mod web;
 
