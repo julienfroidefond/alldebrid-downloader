@@ -290,6 +290,73 @@ pub fn absolutize(p: &str) -> String {
     clean_path(&abs).to_string_lossy().to_string()
 }
 
+/// Variable d'environnement listant des racines d'écriture supplémentaires.
+pub const ALLOWED_ROOTS_ENV: &str = "AD_ALLOWED_ROOTS";
+
+/// Analyse `AD_ALLOWED_ROOTS` : chemins absolus séparés par `:` ou `,`. Les
+/// entrées vides ou relatives sont ignorées (une racine relative dépendrait du
+/// répertoire courant, ce qui la rendrait ambiguë).
+pub fn parse_allowed_roots(raw: &str) -> Vec<PathBuf> {
+    raw.split([':', ','])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| clean_path(&p))
+        .collect()
+}
+
+/// Racines supplémentaires lues dans l'environnement (relu à chaque appel :
+/// les ajouts sont rares et la lecture est peu coûteuse).
+fn env_allowed_roots() -> Vec<PathBuf> {
+    std::env::var(ALLOWED_ROOTS_ENV)
+        .map(|raw| parse_allowed_roots(&raw))
+        .unwrap_or_default()
+}
+
+/// Canonicalise la plus longue partie existante de `path` puis y rajoute le
+/// reste (encore inexistant) : un lien symbolique présent dans la partie
+/// existante est ainsi résolu, même si le dossier final n'existe pas encore.
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(clean_path(&out));
+        }
+        let name = existing.file_name()?.to_os_string();
+        rest.push(name);
+        if !existing.pop() {
+            return None;
+        }
+    }
+}
+
+/// `path` est-il situé dans (ou égal à) l'une des `roots` ?
+///
+/// Le contrôle est d'abord lexical (après suppression de `.`/`..`), puis
+/// refait sur les chemins canonicalisés pour qu'un lien symbolique placé dans
+/// une racine ne permette pas d'écrire ailleurs.
+pub fn path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let lexical = clean_path(path);
+    let Some(canonical) = canonicalize_existing_prefix(&lexical) else {
+        return false;
+    };
+    roots.iter().filter(|r| r.is_absolute()).any(|root| {
+        let root_lexical = clean_path(root);
+        let root_canonical =
+            canonicalize_existing_prefix(&root_lexical).unwrap_or(root_lexical.clone());
+        lexical.starts_with(&root_lexical) && canonical.starts_with(&root_canonical)
+    })
+}
+
 impl Config {
     pub fn load(path: &Path) -> Self {
         let mut cfg: Config = match fs::read_to_string(path) {
@@ -492,6 +559,41 @@ impl Config {
         absolutize(&self.default_save_path)
     }
 
+    /// Racines où l'application a le droit d'écrire : dossier par défaut,
+    /// dossiers des catégories configurées et `extra` (`AD_ALLOWED_ROOTS`).
+    pub fn allowed_roots_with(&self, extra: &[PathBuf]) -> Vec<PathBuf> {
+        let mut roots = vec![PathBuf::from(absolutize(&self.default_save_path))];
+        roots.extend(
+            self.categories
+                .values()
+                .filter(|c| !c.save_path.trim().is_empty())
+                .map(|c| PathBuf::from(absolutize(&c.save_path))),
+        );
+        roots.extend(extra.iter().cloned());
+        roots
+    }
+
+    /// `allowed_roots_with` complété par la variable `AD_ALLOWED_ROOTS`.
+    pub fn allowed_roots(&self) -> Vec<PathBuf> {
+        self.allowed_roots_with(&env_allowed_roots())
+    }
+
+    /// Le dossier `path` est-il une destination d'écriture autorisée ?
+    pub fn is_save_path_allowed(&self, path: &str) -> bool {
+        path_within_roots(Path::new(path), &self.allowed_roots())
+    }
+
+    /// Comme `resolve_save_path`, mais refuse un dossier situé hors des racines
+    /// autorisées (voir `allowed_roots`).
+    pub fn checked_save_path(&self, category: &str, explicit: &str) -> Result<String, String> {
+        let resolved = self.resolve_save_path(category, explicit);
+        if self.is_save_path_allowed(&resolved) {
+            Ok(resolved)
+        } else {
+            Err(save_path_refused_message(&resolved))
+        }
+    }
+
     pub fn verify_web_password(&self, password: &str) -> bool {
         if !self.web_password_hash.is_empty() {
             verify_password_hash(&self.web_password_hash, password)
@@ -514,9 +616,65 @@ impl Config {
     }
 }
 
+/// Message d'erreur d'un dossier de destination hors des racines autorisées.
+pub fn save_path_refused_message(path: &str) -> String {
+    format!(
+        "Dossier de destination refusé : {path} est hors des dossiers autorisés (dossier par défaut, dossiers des catégories ou {ALLOWED_ROOTS_ENV})"
+    )
+}
+
+/// Longueur maximale (en octets) d'un composant de chemin assaini : la plupart
+/// des systèmes de fichiers limitent un nom à 255 octets.
+const MAX_COMPONENT_BYTES: usize = 240;
+
+/// Noms réservés par Windows (insensibles à la casse, avec ou sans extension) :
+/// un partage SMB/NTFS refuserait de créer ces fichiers.
+const WINDOWS_RESERVED: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Tronque `s` à au plus `max` octets sans couper un caractère multi-octets.
+pub fn truncate_on_char_boundary(s: &mut String, max: usize) {
+    if s.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+}
+
+/// Raccourcit un nom trop long en conservant son extension (si elle est courte),
+/// toujours sur une frontière de caractère.
+fn shorten_component(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 16
+        && ext.chars().all(|c| c.is_alphanumeric())
+    {
+        let mut stem = stem.to_string();
+        truncate_on_char_boundary(&mut stem, max - ext.len() - 1);
+        return format!("{stem}.{ext}");
+    }
+    let mut out = s.to_string();
+    truncate_on_char_boundary(&mut out, max);
+    out
+}
+
 /// Assainit un composant de chemin issu d'un torrent (anti-traversée de répertoire).
+///
+/// En plus des séparateurs et caractères interdits, le résultat ne se termine
+/// jamais par un point ou une espace (refusés par Windows/SMB), n'est jamais un
+/// nom réservé Windows (`CON`, `NUL`, `COM1`…) et ne dépasse pas 240 octets
+/// (coupure sur une frontière de caractère UTF-8, extension conservée).
 pub fn sanitize_component(input: &str) -> String {
-    let mut s: String = input
+    let s: String = input
         .chars()
         .map(|c| match c {
             '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
@@ -524,12 +682,24 @@ pub fn sanitize_component(input: &str) -> String {
             c => c,
         })
         .collect();
-    s = s.trim().to_string();
+    let mut s = s.trim().to_string();
     if s.is_empty() || s.chars().all(|c| c == '.') {
-        s = "_".to_string();
+        return "_".to_string();
     }
-    if s.len() > 240 {
-        s.truncate(240);
+    s = shorten_component(&s, MAX_COMPONENT_BYTES);
+    // Point ou espace final : supprimés (après troncature, qui peut en exposer).
+    let trimmed = s.trim_end_matches(['.', ' ']);
+    s = if trimmed.is_empty() {
+        "_".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let stem = s.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_RESERVED
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
+    {
+        s.insert(0, '_');
     }
     s
 }
@@ -1064,5 +1234,96 @@ mod config_more_tests {
         assert_eq!(safe_join(base, "/etc/passwd"), None);
         assert_eq!(safe_join(base, ""), None);
         assert_eq!(safe_join(base, "."), None);
+    }
+
+    #[test]
+    fn sanitize_truncates_on_char_boundary_without_panicking() {
+        // 239 octets ASCII puis un caractère de 2 octets : la coupure naïve à
+        // 240 tomberait au milieu de « é ».
+        let long = format!("{}é{}", "a".repeat(239), "b".repeat(50));
+        let out = sanitize_component(&long);
+        assert!(out.len() <= 240);
+        assert!(out.starts_with(&"a".repeat(239)));
+        // Emojis (4 octets) et accents, avec extension conservée.
+        let emoji = format!("{}.mkv", "🎬é".repeat(80));
+        let out = sanitize_component(&emoji);
+        assert!(out.len() <= 240);
+        assert!(out.ends_with(".mkv"));
+        let mut s = "ééé".to_string();
+        truncate_on_char_boundary(&mut s, 3);
+        assert_eq!(s, "é");
+    }
+
+    #[test]
+    fn sanitize_handles_windows_reserved_names_and_trailing_dots() {
+        assert_eq!(sanitize_component("CON"), "_CON");
+        assert_eq!(sanitize_component("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_component("Com1.tar.gz"), "_Com1.tar.gz");
+        assert_eq!(sanitize_component("CONSOLE.mkv"), "CONSOLE.mkv");
+        assert_eq!(sanitize_component("name."), "name");
+        assert_eq!(sanitize_component("name. . "), "name");
+    }
+
+    #[test]
+    fn allowed_roots_parsing_and_lexical_confinement() {
+        assert_eq!(
+            parse_allowed_roots("/mnt/a:/mnt/b/../c, relative ,,/x/"),
+            vec![
+                PathBuf::from("/mnt/a"),
+                PathBuf::from("/mnt/c"),
+                PathBuf::from("/x")
+            ]
+        );
+        let roots = vec![PathBuf::from("/srv/media")];
+        assert!(path_within_roots(Path::new("/srv/media"), &roots));
+        assert!(path_within_roots(Path::new("/srv/media/tv/show"), &roots));
+        assert!(!path_within_roots(Path::new("/srv/media/../etc"), &roots));
+        assert!(!path_within_roots(Path::new("/srv/mediafoo"), &roots));
+        assert!(!path_within_roots(Path::new("relative"), &roots));
+    }
+
+    #[test]
+    fn checked_save_path_refuses_paths_outside_allowed_roots() {
+        let dir = TempDir::new();
+        let mut cfg = Config::default();
+        cfg.default_save_path = dir.child("dl").to_string_lossy().to_string();
+        cfg.categories.insert(
+            "tv".into(),
+            CategoryConfig {
+                save_path: dir.child("tv").to_string_lossy().to_string(),
+            },
+        );
+        // Dossier par défaut, catégories et sous-dossiers : autorisés.
+        assert!(cfg.checked_save_path("", "").is_ok());
+        assert!(cfg.checked_save_path("tv", "").is_ok());
+        assert!(cfg.checked_save_path("unknown", "").is_ok());
+        let sub = dir.child("dl/sub/dir").to_string_lossy().to_string();
+        assert_eq!(cfg.checked_save_path("", &sub).unwrap(), sub);
+        // Hors racines : refusé avec un message explicite.
+        let err = cfg.checked_save_path("", "/etc").unwrap_err();
+        assert!(err.contains("refusé"));
+        assert!(err.contains(ALLOWED_ROOTS_ENV));
+        let escape = format!("{}/../outside", dir.child("dl").display());
+        assert!(cfg.checked_save_path("", &escape).is_err());
+        // Racines supplémentaires (AD_ALLOWED_ROOTS).
+        let extra = vec![dir.child("extra")];
+        let roots = cfg.allowed_roots_with(&extra);
+        assert!(path_within_roots(&dir.child("extra/x"), &roots));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confinement_resolves_symlinks_inside_roots() {
+        let dir = TempDir::new();
+        let root = dir.child("dl");
+        let outside = dir.child("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        let roots = vec![root.clone()];
+        // Lexicalement dans la racine, mais le lien mène dehors.
+        assert!(!path_within_roots(&root.join("link"), &roots));
+        assert!(!path_within_roots(&root.join("link/new/sub"), &roots));
+        assert!(path_within_roots(&root.join("new/sub"), &roots));
     }
 }
