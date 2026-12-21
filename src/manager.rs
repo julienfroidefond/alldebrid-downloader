@@ -12,7 +12,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub async fn refresh_alldebrid_user(state: &Arc<AppState>) {
-    let token = state.config.read().await.alldebrid_token.trim().to_string();
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
     if token.is_empty() {
         state.ad_account.clear_user();
         return;
@@ -51,7 +54,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
     let mut last_downloaded: HashMap<String, u64> = HashMap::new();
 
     loop {
-        let poll_interval = state.config.read().await.ad_poll_interval_secs.max(1);
+        let poll_interval = state.config.read(|c| c.ad_poll_interval_secs).await;
         if last_ad_poll.elapsed() >= Duration::from_secs(poll_interval) {
             poll_ad(&state).await;
             fetch_pending_files(&state).await;
@@ -82,7 +85,10 @@ pub async fn manager_loop(state: Arc<AppState>) {
 }
 
 async fn poll_ad(state: &Arc<AppState>) {
-    let token = state.config.read().await.alldebrid_token.trim().to_string();
+    let token = state
+        .config
+        .read(|c| c.alldebrid_token.trim().to_string())
+        .await;
     if token.is_empty() {
         return;
     }
@@ -163,7 +169,7 @@ async fn mark_missing_tick(state: &Arc<AppState>, h: &TorrentHandle) {
 }
 
 async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetStatus) {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let code = st.status_code.unwrap_or(0);
     let status_str = st.status.clone().unwrap_or_default();
 
@@ -213,7 +219,7 @@ async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetSta
                     let msg = magnet_error_message(code, status_str.trim());
                     let retry_at = cfg
                         .auto_retry_unavailable
-                        .then(|| now() + cfg.auto_retry_interval_secs.max(60) as i64);
+                        .then(|| now() + cfg.auto_retry_interval_secs as i64);
                     t.debrid_failed(msg.clone(), unavailable, retry_at);
                     (None, Some((t.name.clone(), msg)))
                 }
@@ -241,7 +247,7 @@ async fn apply_status(state: &Arc<AppState>, h: &TorrentHandle, st: &AdMagnetSta
 }
 
 async fn fetch_pending_files(state: &Arc<AppState>) {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
         return;
@@ -335,8 +341,8 @@ async fn fail_files_fetch(state: &Arc<AppState>, t: &Torrent, msg: String) {
 }
 
 async fn schedule(state: &Arc<AppState>) {
-    let cfg = state.config.read().await.clone();
-    let max = cfg.max_concurrent_downloads.clamp(1, 20);
+    let cfg = state.config.get().await;
+    let max = cfg.max_concurrent_downloads;
     let token = cfg.alldebrid_token.trim().to_string();
     if token.is_empty() {
         let has_direct_job = state
@@ -422,7 +428,7 @@ async fn update_speeds(state: &Arc<AppState>, dt: f64, last: &mut HashMap<String
 }
 
 async fn auto_retry(state: &Arc<AppState>) {
-    let cfg = state.config.read().await.clone();
+    let cfg = state.config.get().await;
     if !cfg.auto_retry_unavailable {
         return;
     }
@@ -445,7 +451,7 @@ async fn auto_retry(state: &Arc<AppState>) {
             Ok(()) => state.log("INFO", format!("Nouvelle tentative automatique : {name}")),
             Err(e) => {
                 if let Some(h) = state.torrents.handle(&hash).await {
-                    let retry_at = now() + cfg.auto_retry_interval_secs.max(60) as i64;
+                    let retry_at = now() + cfg.auto_retry_interval_secs as i64;
                     state
                         .torrents
                         .update_deferred(&h, |t| t.next_retry_at = Some(retry_at))
@@ -518,7 +524,7 @@ mod tests {
         assert!(err.unwrap().contains("email verification"));
         assert_eq!(user.unwrap().username, "mockuser");
 
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         refresh_alldebrid_user(&app.state).await;
         assert!(matches!(app.state.ad_account.user_status(), (None, None)));
     }
@@ -593,8 +599,15 @@ mod tests {
     async fn apply_status_error_codes_and_auto_retry_scheduling() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.auto_retry_unavailable = true;
-        app.state.config.write().await.auto_retry_interval_secs = 120;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                auto_retry_unavailable: Some(true),
+                auto_retry_interval_secs: Some(120),
+                ..Default::default()
+            },
+        )
+        .await;
 
         let mut t = torrent(&"2".repeat(40), "dead");
         t.uid = "uid-2".into();
@@ -682,8 +695,15 @@ mod tests {
     async fn fetch_pending_files_applies_filters_paths_and_failures() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.allowed_extensions = vec!["mkv".into()];
-        app.state.config.write().await.exclude_samples = true;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                allowed_extensions: Some(vec!["mkv".into()]),
+                exclude_samples: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
         let save = app.dir.child("downloads").to_string_lossy().to_string();
         mock.with_inner(|s| {
             s.insert_magnet(600, &"5".repeat(40), "multi-show", 4, vec![]);
@@ -746,7 +766,7 @@ mod tests {
         assert!(cur.error.as_deref().unwrap().contains("introuvable"));
 
         // Sans jeton : aucun traitement.
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let mut waiting = torrent(&"8".repeat(40), "no-token");
         waiting.uid = "uid-8".into();
         waiting.alldebrid_id = Some(600);
@@ -769,7 +789,14 @@ mod tests {
     async fn schedule_respects_concurrency_order_and_completed_slots() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.max_concurrent_downloads = 1;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                max_concurrent_downloads: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
         mock.with_inner(|s| {
             s.register_link("https://alldebrid.com/f/s1", "s1.mkv", 1000, b'1');
             s.register_link("https://alldebrid.com/f/s2", "s2.mkv", 1000, b'2');
@@ -904,7 +931,7 @@ mod tests {
     async fn schedule_does_nothing_without_token() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.alldebrid_token.clear();
+        crate::test_support::clear_ad_token(&app.state).await;
         let mut t = torrent(&"e".repeat(40), "queued");
         t.state = TorrentState::Queued;
         t.ad_ready = true;
@@ -1096,8 +1123,15 @@ mod tests {
     async fn auto_retry_restarts_due_torrents_and_handles_failures() {
         let mock = MockAd::start().await;
         let app = TestApp::new(&mock).await;
-        app.state.config.write().await.auto_retry_unavailable = true;
-        app.state.config.write().await.auto_retry_interval_secs = 60;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                auto_retry_unavailable: Some(true),
+                auto_retry_interval_secs: Some(60),
+                ..Default::default()
+            },
+        )
+        .await;
         mock.with_inner(|s| {
             s.insert_magnet(800, &"1".repeat(40), "dead-auto", 15, vec![]);
         });
@@ -1117,7 +1151,14 @@ mod tests {
         assert!(mock.with_inner(|s| s.restarted_ids.contains(&800)));
 
         // Option désactivée : rien ne se passe.
-        app.state.config.write().await.auto_retry_unavailable = false;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                auto_retry_unavailable: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
         app.state
             .torrents
             .edit(&"1".repeat(40), |t| {
@@ -1138,7 +1179,14 @@ mod tests {
         );
 
         // Échec de relance : prochaine tentative repoussée.
-        app.state.config.write().await.auto_retry_unavailable = true;
+        crate::test_support::patch_config(
+            &app.state,
+            crate::config::ConfigPatch {
+                auto_retry_unavailable: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
         mock.with_inner(|s| {
             s.restart_error = Some(("MAGNET_BOOM".into(), "boom".into()));
         });

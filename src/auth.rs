@@ -47,8 +47,10 @@ async fn basic_creds_valid(state: &AppState, headers: &HeaderMap) -> bool {
     let Some((u, p)) = text.split_once(':') else {
         return false;
     };
-    let cfg = state.config.read().await;
-    constant_time_eq(u, &cfg.web_username) && cfg.verify_web_password(p)
+    state
+        .config
+        .read(|cfg| constant_time_eq(u, &cfg.web_username) && cfg.verify_web_password(p))
+        .await
 }
 
 pub async fn is_authenticated(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
