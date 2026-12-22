@@ -55,6 +55,7 @@ fn unavailable(hash: &str, name: &str, id: u64) -> Torrent {
     t
 }
 
+mod reconcile;
 mod retry;
 mod schedule;
 mod status_poll;

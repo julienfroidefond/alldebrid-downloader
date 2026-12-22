@@ -4,7 +4,7 @@ import type { Dashboard, Notify, Settings, Torrent } from "../../types";
 import { byPriority, phaseOf, plural, postForm, postJson } from "../../lib";
 import type { SpeedPoint } from "../App";
 import { Icon } from "../Icon";
-import { Empty, Segmented } from "../ui";
+import { Empty, Segmented, Stepper } from "../ui";
 import { ConfirmDialog, type Confirm } from "./ConfirmDialog";
 import { FILTER_PHASES, type Filter } from "./filter";
 import { Flux } from "./Flux";
@@ -20,6 +20,7 @@ export function TorrentView({
   onToast,
   onAdd,
   onGoSettings,
+  onSettingsChange,
 }: {
   dashboard: Dashboard;
   speed: SpeedPoint[];
@@ -28,6 +29,7 @@ export function TorrentView({
   onToast: Notify;
   onAdd: () => void;
   onGoSettings: () => void;
+  onSettingsChange: (s: Settings) => void;
 }) {
   const [filter, setFilter] = useState<Filter>(() => (localStorage.getItem("ad-filter") as Filter) || "all");
   const [search, setSearch] = useState("");
@@ -35,6 +37,7 @@ export function TorrentView({
   const [limit, setLimit] = useState(PAGE);
   const [confirm, setConfirm] = useState<Confirm>(null);
   const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [limitBusy, setLimitBusy] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const o = dashboard.overview;
 
@@ -91,6 +94,21 @@ export function TorrentView({
     }
   }
 
+  async function changeLimit(v: number) {
+    if (!settings || limitBusy || v === settings.max_concurrent_downloads) return;
+    setLimitBusy(true);
+    try {
+      const next = await postJson<Settings>("/api/ui/settings", { max_concurrent_downloads: v });
+      onSettingsChange(next);
+      onToast("Réglages enregistrés");
+      await onReload();
+    } catch (e: any) {
+      onToast(e.message || "Enregistrement impossible", "error");
+    } finally {
+      setLimitBusy(false);
+    }
+  }
+
   async function retryAll() {
     const targets = dashboard.torrents.filter((t) => phaseOf(t) === "problem");
     const results = await Promise.allSettled(
@@ -109,10 +127,26 @@ export function TorrentView({
         <div>
           <h1>Téléchargements</h1>
         </div>
-        <button className="btn btn-primary" onClick={onAdd} title="Ajouter (N)">
-          <Icon name="plus" />
-          <span>Ajouter</span>
-        </button>
+        <div className="page-head-tools">
+          {settings && (
+            <div className="limit-control" title="Nombre maximal de téléchargements simultanés">
+              <span>Torrents simultanés</span>
+              <Stepper
+                id="home-max-concurrent"
+                label="Torrents simultanés"
+                min={1}
+                max={20}
+                value={settings.max_concurrent_downloads}
+                onChange={changeLimit}
+                disabled={limitBusy}
+              />
+            </div>
+          )}
+          <button className="btn btn-primary" onClick={onAdd} title="Ajouter (N)">
+            <Icon name="plus" />
+            <span>Ajouter</span>
+          </button>
+        </div>
       </header>
 
       {!o.ad_configured && (

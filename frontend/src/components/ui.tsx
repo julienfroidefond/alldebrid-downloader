@@ -84,6 +84,7 @@ export function Stepper({
   max,
   label,
   id,
+  disabled = false,
 }: {
   value: number;
   onChange: (v: number) => void;
@@ -91,11 +92,12 @@ export function Stepper({
   max: number;
   label: string;
   id?: string;
+  disabled?: boolean;
 }) {
   const clamp = (v: number) => Math.min(max, Math.max(min, v));
   return (
     <div className="stepper">
-      <button type="button" aria-label={`Diminuer ${label}`} onClick={() => onChange(clamp(value - 1))} disabled={value <= min}>
+      <button type="button" aria-label={`Diminuer ${label}`} onClick={() => onChange(clamp(value - 1))} disabled={disabled || value <= min}>
         −
       </button>
       <input
@@ -106,9 +108,10 @@ export function Stepper({
         max={max}
         value={value}
         aria-label={label}
+        disabled={disabled}
         onChange={(e) => onChange(clamp(e.target.valueAsNumber || min))}
       />
-      <button type="button" aria-label={`Augmenter ${label}`} onClick={() => onChange(clamp(value + 1))} disabled={value >= max}>
+      <button type="button" aria-label={`Augmenter ${label}`} onClick={() => onChange(clamp(value + 1))} disabled={disabled || value >= max}>
         +
       </button>
     </div>

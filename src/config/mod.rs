@@ -123,6 +123,11 @@ pub struct ConfigChanges {
     /// Un changement d'identifiants a été ignoré car ils sont gérés par
     /// l'environnement (`AD_ADMIN_*`).
     pub credentials_locked_ignored: bool,
+    /// La limite de téléchargements simultanés a changé.
+    pub max_concurrent_downloads_changed: bool,
+    /// La limite de téléchargements simultanés a été abaissée (les torrents en
+    /// excédent doivent être mis en pause).
+    pub max_concurrent_downloads_decreased: bool,
     pub token: Option<TokenChange>,
 }
 
@@ -595,6 +600,10 @@ impl Config {
         }
         self.normalize();
         changes.changed = *self != before;
+        changes.max_concurrent_downloads_changed =
+            self.max_concurrent_downloads != before.max_concurrent_downloads;
+        changes.max_concurrent_downloads_decreased =
+            self.max_concurrent_downloads < before.max_concurrent_downloads;
         Ok(changes)
     }
 

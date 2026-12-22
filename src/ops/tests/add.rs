@@ -272,6 +272,7 @@ async fn add_magnet_too_many_active_pauses_then_resumes_automatically() {
     let t = app.state.torrents.get(&hash).await.unwrap();
     assert!(!t.ad_upload_pending);
     assert!(!t.paused);
+    assert!(!t.paused_by_limit);
     assert_eq!(t.state, TorrentState::Fetching);
     assert!(t.ad_ready);
     assert!(t.alldebrid_id.is_some());

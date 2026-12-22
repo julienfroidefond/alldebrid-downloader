@@ -837,6 +837,22 @@ input.choice-input {
   flex-wrap: wrap;
   min-height: 44px;
 }
+.page-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.limit-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.limit-control > span {
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
 .page-head h1 {
   font: 700 30px/1.1 var(--display);
   letter-spacing: -0.025em;

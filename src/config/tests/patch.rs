@@ -121,6 +121,70 @@ fn apply_patch_validates_normalizes_and_reports_changes() {
 }
 
 #[test]
+fn apply_patch_tracks_concurrent_limit_changes_and_direction() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.max_concurrent_downloads, 2);
+
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(changes.changed);
+    assert!(changes.max_concurrent_downloads_changed);
+    assert!(changes.max_concurrent_downloads_decreased);
+
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(changes, ConfigChanges::default());
+
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(4),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(changes.changed);
+    assert!(changes.max_concurrent_downloads_changed);
+    assert!(!changes.max_concurrent_downloads_decreased);
+
+    // Valeur brute au-delà des bornes : normalisée avant comparaison.
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(999),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(changes.changed);
+    assert!(changes.max_concurrent_downloads_changed);
+    assert!(!changes.max_concurrent_downloads_decreased);
+    assert_eq!(cfg.max_concurrent_downloads, 20);
+
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(999),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(changes, ConfigChanges::default());
+
+    let changes = cfg
+        .apply_patch(ConfigPatch {
+            max_concurrent_downloads: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(cfg.max_concurrent_downloads, 1);
+    assert!(changes.max_concurrent_downloads_changed);
+    assert!(changes.max_concurrent_downloads_decreased);
+}
+
+#[test]
 fn apply_patch_credentials_are_hashed_and_flagged() {
     let mut cfg = Config::default();
     let changes = cfg

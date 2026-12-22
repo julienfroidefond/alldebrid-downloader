@@ -65,6 +65,7 @@ pub async fn manager_loop(state: Arc<AppState>) {
         }
         sync_arr_failure_reports(&state).await;
         resume_pending_ad_uploads(&state).await;
+        reconcile_download_limit(&state, false).await;
         schedule(&state).await;
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_tick).as_secs_f64().max(0.1);
@@ -423,6 +424,102 @@ async fn fail_files_fetch(state: &Arc<AppState>, t: &Torrent, msg: String) {
         "WARN",
         format!("Torrent indisponible « {} » : {msg}", t.name),
     );
+}
+
+/// Applique la limite de téléchargements simultanés.
+///
+/// `pause_excess` n'est vrai que lors d'un abaissement effectif de la limite :
+/// les torrents prêts ou actifs les plus récents au-delà de `max` sont alors
+/// mis en pause (les téléchargements actifs sont interrompus) et marqués
+/// `paused_by_limit`. Dans tous les cas, les torrents mis en pause au titre de
+/// la limite sont repris, du plus ancien au plus récent, dans la limite des
+/// places disponibles. Les pauses manuelles et les attentes d'envoi AllDebrid
+/// ne sont jamais touchées.
+pub async fn reconcile_download_limit(state: &Arc<AppState>, pause_excess: bool) {
+    let max = state.config.read(|c| c.max_concurrent_downloads).await;
+
+    if pause_excess {
+        let mut candidates: Vec<(i64, String)> = state
+            .torrents
+            .read(|ts| {
+                ts.filter(|t| t.limit_eligible())
+                    .map(|t| (t.added_on, t.hash.clone()))
+                    .collect()
+            })
+            .await;
+        candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if candidates.len() > max {
+            let hashes: Vec<String> = candidates.into_iter().skip(max).map(|(_, h)| h).collect();
+            let mut paused: Vec<String> = Vec::new();
+            state
+                .torrents
+                .update_many(&hashes, |t| {
+                    if t.pause_by_limit() {
+                        paused.push(t.hash.clone());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .await;
+            if !paused.is_empty() {
+                state.downloads.interrupt_many(&paused);
+                state.log(
+                    "INFO",
+                    format!(
+                        "Limite de téléchargements simultanés atteinte : {} torrent(s) mis en pause",
+                        paused.len()
+                    ),
+                );
+            }
+        }
+    }
+
+    // Places restantes hors torrents prêts/actifs non en pause : les torrents
+    // mis en pause par la limite reprennent du plus ancien au plus récent.
+    let occupied = state
+        .torrents
+        .read(|ts| ts.filter(|t| t.limit_eligible()).count())
+        .await;
+    let mut remaining = max.saturating_sub(occupied);
+    if remaining == 0 {
+        return;
+    }
+    let mut limit_paused: Vec<(i64, String)> = state
+        .torrents
+        .read(|ts| {
+            ts.filter(|t| t.is_limit_paused())
+                .map(|t| (t.added_on, t.hash.clone()))
+                .collect()
+        })
+        .await;
+    if limit_paused.is_empty() {
+        return;
+    }
+    limit_paused.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let hashes: Vec<String> = limit_paused.into_iter().map(|(_, h)| h).collect();
+    let mut resumed = 0usize;
+    state
+        .torrents
+        .update_many(&hashes, |t| {
+            if remaining == 0 {
+                return false;
+            }
+            if t.resume_by_limit() {
+                remaining -= 1;
+                resumed += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .await;
+    if resumed > 0 {
+        state.log(
+            "INFO",
+            format!("Limite de téléchargements simultanés : {resumed} torrent(s) repris"),
+        );
+    }
 }
 
 async fn schedule(state: &Arc<AppState>) {

@@ -143,6 +143,9 @@ pub struct Torrent {
     pub state: TorrentState,
     pub availability: Availability,
     pub paused: bool,
+    /// Mis en pause automatiquement parce que la limite de téléchargements
+    /// simultanés a été abaissée (repris dès qu'un créneau se libère).
+    pub paused_by_limit: bool,
     /// En attente d'un créneau AllDebrid (limite de magnets actifs atteinte).
     pub ad_upload_pending: bool,
     pub error: Option<String>,
@@ -470,6 +473,25 @@ impl Torrent {
         self.state == TorrentState::Queued && !self.paused && self.ad_ready && self.files_fetched
     }
 
+    /// Téléchargement prêt ou actif pouvant être suspendu par la limite de
+    /// téléchargements simultanés (hors attente d'envoi AllDebrid).
+    pub fn limit_eligible(&self) -> bool {
+        !self.ad_upload_pending
+            && ((self.state == TorrentState::Downloading && !self.paused) || self.can_start())
+    }
+
+    /// Mis en pause au titre de la limite de téléchargements simultanés, et
+    /// toujours reprenable automatiquement (jamais confondu avec une pause
+    /// manuelle ou une attente d'envoi AllDebrid).
+    pub fn is_limit_paused(&self) -> bool {
+        self.paused_by_limit
+            && self.paused
+            && self.state == TorrentState::Paused
+            && !self.ad_upload_pending
+            && self.ad_ready
+            && self.files_fetched
+    }
+
     // --- Transitions d'état -------------------------------------------------
     //
     // Chaque transition encode une règle métier ; les champs dérivés (tailles,
@@ -747,10 +769,37 @@ impl Torrent {
             return false;
         }
         self.paused = true;
+        self.paused_by_limit = false;
         self.dlspeed = 0;
         if self.state != TorrentState::Error {
             self.state = TorrentState::Paused;
         }
+        true
+    }
+
+    /// Mise en pause automatique pour respecter la limite de téléchargements
+    /// simultanés. Ne touche qu'un torrent prêt ou actif non déjà en pause.
+    pub fn pause_by_limit(&mut self) -> bool {
+        if !self.limit_eligible() {
+            return false;
+        }
+        self.paused = true;
+        self.paused_by_limit = true;
+        self.dlspeed = 0;
+        self.state = TorrentState::Paused;
+        true
+    }
+
+    /// Reprise automatique d'une pause due à la limite, uniquement quand le
+    /// torrent reste prêt à démarrer (fichiers connus, hors envoi AllDebrid).
+    pub fn resume_by_limit(&mut self) -> bool {
+        if !self.is_limit_paused() {
+            return false;
+        }
+        self.paused = false;
+        self.paused_by_limit = false;
+        self.dlspeed = 0;
+        self.state = TorrentState::Queued;
         true
     }
 
@@ -764,9 +813,11 @@ impl Torrent {
     /// indéfiniment un identifiant AllDebrid.
     pub fn resume(&mut self) -> bool {
         if !self.paused {
+            self.paused_by_limit = false;
             return false;
         }
         self.paused = false;
+        self.paused_by_limit = false;
         if self.ad_upload_pending {
             self.state = TorrentState::Queued;
             self.next_retry_at = None;
@@ -792,6 +843,7 @@ impl Torrent {
     pub fn defer_ad_upload(&mut self, retry_at: i64) {
         self.ad_upload_pending = true;
         self.paused = true;
+        self.paused_by_limit = false;
         self.state = TorrentState::Paused;
         self.ad_status = "En attente AllDebrid".to_string();
         self.ad_status_code = AD_CODE_NONE;

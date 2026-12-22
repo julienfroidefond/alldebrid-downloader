@@ -186,6 +186,80 @@ async fn set_preferences_username_change_revokes_other_sessions() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_preferences_download_limit_reconciles_torrents() {
+    let mock = MockAd::start().await;
+    let app = TestApp::new(&mock).await;
+    let router = app.router();
+    let cookie = login(&router).await;
+    let hashes: Vec<String> = (1..=3).map(|i| i.to_string().repeat(40)).collect();
+    for (idx, hash) in hashes.iter().enumerate() {
+        let mut t = torrent(hash, &format!("t{idx}"));
+        t.state = TorrentState::Queued;
+        t.ad_ready = true;
+        t.files_fetched = true;
+        t.added_on = 10 + idx as i64;
+        insert(&app, t).await;
+    }
+
+    // Abaissement de 2 (défaut) à 1 via l'API qBittorrent.
+    let body = json!({"max_active_downloads": 1}).to_string();
+    let resp = send(
+        &router,
+        post_form(
+            "/api/v2/app/setPreferences",
+            Some(&cookie),
+            &[("json", &body)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_text(resp).await, "Ok.");
+    let first = app.state.torrents.get(&hashes[0]).await.unwrap();
+    assert_eq!(first.state, TorrentState::Queued);
+    assert!(!first.paused_by_limit);
+    for hash in &hashes[1..] {
+        let t = app.state.torrents.get(hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Paused);
+        assert!(t.paused_by_limit);
+    }
+
+    // Une préférence sans effet sur la limite ne réconcilie pas.
+    let body = json!({"start_paused": true}).to_string();
+    let resp = send(
+        &router,
+        post_form(
+            "/api/v2/app/setPreferences",
+            Some(&cookie),
+            &[("json", &body)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for hash in &hashes[1..] {
+        assert!(app.state.torrents.get(hash).await.unwrap().paused_by_limit);
+    }
+
+    // Relèvement à 3 : tous les torrents en pause limite reprennent.
+    let body = json!({"max_active_downloads": 3}).to_string();
+    let resp = send(
+        &router,
+        post_form(
+            "/api/v2/app/setPreferences",
+            Some(&cookie),
+            &[("json", &body)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for hash in &hashes {
+        let t = app.state.torrents.get(hash).await.unwrap();
+        assert_eq!(t.state, TorrentState::Queued);
+        assert!(!t.paused);
+        assert!(!t.paused_by_limit);
+    }
+}
+
 /// Constat 8 : un échec d'application des préférences n'est pas masqué.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_preferences_reports_persistence_failure() {

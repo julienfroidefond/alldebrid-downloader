@@ -424,6 +424,7 @@ pub async fn resume_pending_ad_uploads(state: &Arc<AppState>) {
                     .update(&handle, |cur| {
                         cur.ad_upload_pending = false;
                         cur.paused = false;
+                        cur.paused_by_limit = false;
                         cur.next_retry_at = None;
                         apply_upload_success(cur, &uploaded);
                         (cur.hash.clone(), cur.name.clone())

@@ -363,6 +363,7 @@ export function App() {
                   onToast={notify}
                   onAdd={() => setAdd({ open: true })}
                   onGoSettings={() => setView("settings")}
+                  onSettingsChange={setSettings}
                 />
               ) : (
                 <div className="skeleton-page" />
