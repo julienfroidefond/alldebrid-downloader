@@ -277,6 +277,117 @@ fn pause_and_resume_rules() {
 }
 
 #[test]
+fn limit_pause_transitions_track_only_automatic_pauses() {
+    let mut t = Torrent {
+        state: TorrentState::Downloading,
+        dlspeed: 42,
+        ad_ready: true,
+        files_fetched: true,
+        ..Default::default()
+    };
+    assert!(!t.paused_by_limit);
+    assert!(t.limit_eligible());
+    assert!(t.pause_by_limit());
+    assert!(t.paused);
+    assert!(t.paused_by_limit);
+    assert_eq!(t.state, TorrentState::Paused);
+    assert_eq!(t.dlspeed, 0);
+    assert!(t.is_limit_paused());
+    assert!(!t.limit_eligible());
+    assert!(!t.pause_by_limit());
+    assert!(t.resume_by_limit());
+    assert!(!t.paused);
+    assert!(!t.paused_by_limit);
+    assert_eq!(t.state, TorrentState::Queued);
+    assert!(!t.resume_by_limit());
+    assert!(t.limit_eligible());
+
+    // Pause manuelle d'un torrent mis en pause par la limite : ne sera pas
+    // reprise automatiquement.
+    let mut t = Torrent {
+        state: TorrentState::Queued,
+        ad_ready: true,
+        files_fetched: true,
+        ..Default::default()
+    };
+    assert!(t.pause_by_limit());
+    assert!(t.pause());
+    assert!(!t.paused_by_limit);
+    assert!(!t.is_limit_paused());
+    assert!(!t.resume_by_limit());
+    assert!(t.resume());
+    assert!(!t.paused);
+    assert_eq!(t.state, TorrentState::Queued);
+
+    // Reprise manuelle d'une pause due à la limite : efface aussi le marqueur.
+    let mut t = Torrent {
+        state: TorrentState::Queued,
+        ad_ready: true,
+        files_fetched: true,
+        ..Default::default()
+    };
+    assert!(t.pause_by_limit());
+    assert!(t.resume());
+    assert!(!t.paused_by_limit);
+    assert_eq!(t.state, TorrentState::Queued);
+
+    // Déjà en pause manuelle : jamais ré-étiqueté par la limite.
+    let mut manual = Torrent {
+        state: TorrentState::Paused,
+        paused: true,
+        ad_ready: true,
+        files_fetched: true,
+        ..Default::default()
+    };
+    assert!(!manual.limit_eligible());
+    assert!(!manual.pause_by_limit());
+    assert!(!manual.paused_by_limit);
+
+    // En attente d'envoi AllDebrid : ni pausable ni reprenable par la limite.
+    let mut pending = Torrent {
+        state: TorrentState::Queued,
+        ad_ready: true,
+        files_fetched: true,
+        ad_upload_pending: true,
+        ..Default::default()
+    };
+    assert!(!pending.limit_eligible());
+    assert!(!pending.pause_by_limit());
+    pending.paused_by_limit = true;
+    assert!(!pending.is_limit_paused());
+    pending.paused_by_limit = false;
+    pending.defer_ad_upload(123);
+    assert!(!pending.paused_by_limit);
+    assert_eq!(pending.state, TorrentState::Paused);
+    assert!(!pending.resume_by_limit());
+
+    // États non concernés par la limite.
+    for state in [
+        TorrentState::Fetching,
+        TorrentState::Completed,
+        TorrentState::Error,
+    ] {
+        let mut t = Torrent {
+            state,
+            ad_ready: true,
+            files_fetched: true,
+            ..Default::default()
+        };
+        assert!(!t.limit_eligible());
+        assert!(!t.pause_by_limit());
+        assert!(!t.paused_by_limit);
+    }
+}
+
+#[test]
+fn persisted_torrent_without_limit_flag_defaults_to_false() {
+    let mut value = serde_json::to_value(Torrent::default()).unwrap();
+    value.as_object_mut().unwrap().remove("paused_by_limit");
+    let t: Torrent = serde_json::from_value(value).unwrap();
+    assert!(!t.paused_by_limit);
+}
+
+#[test]
 fn resume_of_never_sent_torrent_becomes_recoverable_error() {
     // Audit H1 : en pause sans identifiant AllDebrid ni envoi en cours, la
     // reprise laissait le torrent « en attente d'AllDebrid » à vie.

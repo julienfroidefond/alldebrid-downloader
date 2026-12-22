@@ -349,6 +349,112 @@ async fn invalid_listen_addr_is_rejected_with_clear_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_update_lowering_and_raising_download_limit_reconciles_torrents() {
+    let mock = MockAd::start().await;
+    let app = TestApp::new(&mock).await;
+    let router = app.router();
+    let cookie = app.session_cookie().await;
+    let hashes: Vec<String> = (1..=4).map(|i| i.to_string().repeat(40)).collect();
+    for (idx, hash) in hashes.iter().enumerate() {
+        let mut t = torrent(hash, &format!("t{idx}"));
+        t.state = crate::model::TorrentState::Queued;
+        t.ad_ready = true;
+        t.files_fetched = true;
+        t.added_on = 10 + idx as i64;
+        insert(&app, t).await;
+    }
+
+    // Abaissement de 2 (défaut) à 1 : les trois plus récents passent en pause
+    // limite.
+    let resp = send(
+        &router,
+        post_json(
+            "/api/ui/settings",
+            Some(&cookie),
+            &json!({"max_concurrent_downloads": 1}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["max_concurrent_downloads"], 1);
+    let first = app.state.torrents.get(&hashes[0]).await.unwrap();
+    assert_eq!(first.state, crate::model::TorrentState::Queued);
+    assert!(!first.paused_by_limit);
+    for hash in &hashes[1..] {
+        let t = app.state.torrents.get(hash).await.unwrap();
+        assert_eq!(t.state, crate::model::TorrentState::Paused);
+        assert!(t.paused_by_limit);
+    }
+
+    // Un autre réglage ne déclenche pas de réconciliation.
+    let resp = send(
+        &router,
+        post_json(
+            "/api/ui/settings",
+            Some(&cookie),
+            &json!({"exclude_samples": true}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    for hash in &hashes[1..] {
+        assert!(app.state.torrents.get(hash).await.unwrap().paused_by_limit);
+    }
+
+    // Relèvement à 3 : les deux plus anciens en pause limite reprennent, pas
+    // le dernier.
+    let resp = send(
+        &router,
+        post_json(
+            "/api/ui/settings",
+            Some(&cookie),
+            &json!({"max_concurrent_downloads": 3}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v["max_concurrent_downloads"], 3);
+    for hash in &hashes[..3] {
+        let t = app.state.torrents.get(hash).await.unwrap();
+        assert_eq!(t.state, crate::model::TorrentState::Queued);
+        assert!(!t.paused);
+        assert!(!t.paused_by_limit);
+    }
+    assert!(
+        app.state
+            .torrents
+            .get(&hashes[3])
+            .await
+            .unwrap()
+            .paused_by_limit
+    );
+
+    // Nouvel abaissement à 1 : les torrents repris au-dessus de la nouvelle
+    // limite sont repausés par la limite.
+    let resp = send(
+        &router,
+        post_json(
+            "/api/ui/settings",
+            Some(&cookie),
+            &json!({"max_concurrent_downloads": 1}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = app.state.torrents.get(&hashes[0]).await.unwrap();
+    assert_eq!(first.state, crate::model::TorrentState::Queued);
+    assert!(!first.paused);
+    for hash in &hashes[1..] {
+        let t = app.state.torrents.get(hash).await.unwrap();
+        assert_eq!(t.state, crate::model::TorrentState::Paused);
+        assert!(t.paused);
+        assert!(t.paused_by_limit);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_update_reports_failures_and_keeps_absent_fields() {
     let mock = MockAd::start().await;
     let app = TestApp::new(&mock).await;

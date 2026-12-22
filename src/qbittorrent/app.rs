@@ -234,6 +234,13 @@ pub async fn set_preferences(
             "Identifiants de connexion modifiés via l'API qBittorrent : les autres sessions ont été révoquées",
         );
     }
+    if changes.max_concurrent_downloads_changed {
+        crate::manager::reconcile_download_limit(
+            &state,
+            changes.max_concurrent_downloads_decreased,
+        )
+        .await;
+    }
     if changes.changed {
         state.log("INFO", "Préférences mises à jour via l'API qBittorrent");
         state.notify_worker();

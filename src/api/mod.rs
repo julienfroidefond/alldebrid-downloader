@@ -479,6 +479,13 @@ pub async fn settings_update(
                 }
                 None => {}
             }
+            if changes.max_concurrent_downloads_changed {
+                crate::manager::reconcile_download_limit(
+                    &state,
+                    changes.max_concurrent_downloads_decreased,
+                )
+                .await;
+            }
         }
         Err(e) => {
             if !e.is_validation() {
