@@ -140,7 +140,7 @@ export const phaseLabel: Record<Phase, string> = {
   problem: "À vérifier",
 };
 
-const phaseOrder: Record<Phase, number> = {
+export const phaseOrder: Record<Phase, number> = {
   local: 0,
   cloud: 1,
   problem: 2,

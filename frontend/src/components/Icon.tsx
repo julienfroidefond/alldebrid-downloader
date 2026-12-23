@@ -38,6 +38,9 @@ const paths: Record<string, string> = {
   menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
   plug: '<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  sort: '<path d="M8 5v14m0 0-3-3m3 3 3-3"/><path d="M16 19V5m0 0-3 3m3-3 3 3"/>',
+  arrowUp: '<path d="M12 19V5m0 0-6 6m6-6 6 6"/>',
+  arrowDown: '<path d="M12 5v14m0 0 6-6m-6 6-6-6"/>',
 };
 
 export type IconName = keyof typeof paths;
