@@ -1182,6 +1182,103 @@ input.choice-input {
   right: 10px;
   pointer-events: none;
 }
+.sort-wrap {
+  position: relative;
+}
+.sort-trigger.is-open {
+  background: var(--surface-2);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+.sort-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1;
+}
+.sort-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 25;
+  width: min(420px, calc(100vw - 32px));
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: 0 20px 55px rgba(0, 0, 0, 0.48);
+}
+.sort-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sort-head strong {
+  font-size: 13px;
+}
+.sort-reset {
+  padding: 3px 5px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.sort-reset:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.sort-rules {
+  display: grid;
+  gap: 6px;
+}
+.sort-rule {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 26px 26px 26px 26px;
+  align-items: center;
+  gap: 4px;
+}
+.sort-rank {
+  color: var(--faint);
+  font: 600 11.5px var(--mono);
+  text-align: center;
+}
+.sort-rule select {
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+.sort-rule .icon-btn:disabled {
+  opacity: 0.25;
+}
+.sort-move .icon {
+  width: 13px;
+  height: 13px;
+}
+.sort-up .icon {
+  transform: rotate(-90deg);
+}
+.sort-down .icon {
+  transform: rotate(90deg);
+}
+.sort-add {
+  width: 100%;
+  border-style: dashed;
+  color: var(--muted);
+}
+.sort-add:hover:not(:disabled) {
+  color: var(--text);
+}
+.sort-panel .hint {
+  font-size: 12px;
+}
 .rows {
   display: grid;
   gap: 6px;
@@ -2642,6 +2739,10 @@ input.choice-input {
   .list-tools,
   .search {
     width: 100%;
+  }
+  .sort-panel {
+    left: 0;
+    right: auto;
   }
   .row-main {
     grid-template-columns: auto minmax(0, 1fr);

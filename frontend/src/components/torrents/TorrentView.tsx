@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Dashboard, Notify, Settings, Torrent } from "../../types";
-import { byPriority, phaseOf, plural, postForm, postJson } from "../../lib";
+import { phaseOf, plural, postForm, postJson } from "../../lib";
 import type { SpeedPoint } from "../App";
 import { Icon } from "../Icon";
 import { Empty, Segmented, Stepper } from "../ui";
@@ -9,6 +9,8 @@ import { ConfirmDialog, type Confirm } from "./ConfirmDialog";
 import { FILTER_PHASES, type Filter } from "./filter";
 import { Flux } from "./Flux";
 import { Row } from "./Row";
+import { SortMenu } from "./SortMenu";
+import { loadSort, saveSort, sortTorrents, type SortRule } from "./sort";
 
 const PAGE = 60;
 
@@ -32,6 +34,7 @@ export function TorrentView({
   onSettingsChange: (s: Settings) => void;
 }) {
   const [filter, setFilter] = useState<Filter>(() => (localStorage.getItem("ad-filter") as Filter) || "all");
+  const [sort, setSort] = useState<SortRule[]>(loadSort);
   const [search, setSearch] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [limit, setLimit] = useState(PAGE);
@@ -42,7 +45,8 @@ export function TorrentView({
   const o = dashboard.overview;
 
   useEffect(() => localStorage.setItem("ad-filter", filter), [filter]);
-  useEffect(() => setLimit(PAGE), [filter, search]);
+  useEffect(() => saveSort(sort), [sort]);
+  useEffect(() => setLimit(PAGE), [filter, search, sort]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
@@ -70,11 +74,11 @@ export function TorrentView({
   const list = useMemo(() => {
     const q = search.trim().toLowerCase();
     const phases = FILTER_PHASES[filter];
-    return dashboard.torrents
+    const filtered = dashboard.torrents
       .filter((t) => !phases || phases.includes(phaseOf(t)))
-      .filter((t) => !q || `${t.name} ${t.hash} ${t.category || ""} ${t.tags || ""} ${t.error || ""}`.toLowerCase().includes(q))
-      .sort(byPriority);
-  }, [dashboard.torrents, filter, search]);
+      .filter((t) => !q || `${t.name} ${t.hash} ${t.category || ""} ${t.tags || ""} ${t.error || ""}`.toLowerCase().includes(q));
+    return sortTorrents(filtered, sort);
+  }, [dashboard.torrents, filter, search, sort]);
 
   async function act(a: "pause" | "resume" | "retry", t: Torrent) {
     setBusy((b) => new Set(b).add(t.hash));
@@ -199,6 +203,7 @@ export function TorrentView({
                 Retirer de la liste
               </button>
             )}
+            <SortMenu rules={sort} onChange={setSort} />
             <label className="search">
               <Icon name="search" />
               <input
