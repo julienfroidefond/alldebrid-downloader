@@ -207,7 +207,7 @@ fn bootstrap_requires_environment_credentials() {
     assert!(err.contains("AD_ADMIN_PASSWORD"));
     assert!(!cfg.has_web_password());
 
-    let err = bootstrap_admin_credentials(&mut cfg, None, Some("secret"), None).unwrap_err();
+    let err = bootstrap_admin_credentials(&mut cfg, None, Some(test_password()), None).unwrap_err();
     assert!(err.contains("AD_ADMIN_USERNAME"));
 
     let err = bootstrap_admin_credentials(&mut cfg, Some("admin"), None, None).unwrap_err();
@@ -217,27 +217,30 @@ fn bootstrap_requires_environment_credentials() {
 #[test]
 fn bootstrap_uses_env_credentials_and_password_file() {
     let mut cfg = Config::default();
-    let res = bootstrap_admin_credentials(&mut cfg, Some(" boss "), Some("s3cret!"), None).unwrap();
+    let password = test_password();
+    let res = bootstrap_admin_credentials(&mut cfg, Some(" boss "), Some(password), None).unwrap();
     assert!(res.changed && res.used_env);
     assert_eq!(cfg.web_username, "boss");
-    assert!(cfg.verify_web_password("s3cret!"));
+    assert!(cfg.verify_web_password(password));
     assert!(cfg.web_password.is_empty());
 
     // Le fichier a priorité sur AD_ADMIN_PASSWORD.
     let dir = TempDir::new();
     let file = dir.child("secret.txt");
-    std::fs::write(&file, "file-secret\n").unwrap();
+    let file_password = format!("{}-file", test_password());
+    let env_password = format!("{}-env", test_password());
+    std::fs::write(&file, format!("{file_password}\n")).unwrap();
     let mut cfg = Config::default();
     let res = bootstrap_admin_credentials(
         &mut cfg,
         Some("ops"),
-        Some("ignored"),
+        Some(env_password.as_str()),
         Some(file.to_string_lossy().as_ref()),
     )
     .unwrap();
     assert!(res.used_env);
-    assert!(cfg.verify_web_password("file-secret"));
-    assert!(!cfg.verify_web_password("ignored"));
+    assert!(cfg.verify_web_password(&file_password));
+    assert!(!cfg.verify_web_password(&env_password));
 
     let mut cfg = Config::default();
     let err = bootstrap_admin_credentials(
@@ -260,18 +263,30 @@ fn bootstrap_uses_env_credentials_and_password_file() {
 
 #[test]
 fn bootstrap_environment_credentials_are_always_authoritative() {
+    let legacy_password = format!("{}-legacy", test_password());
+    let env_password = format!("{}-env", test_password());
     let mut custom = Config::default();
-    custom.set_web_password("mon-mot-de-passe").unwrap();
-    let res =
-        bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None).unwrap();
+    custom.set_web_password(&legacy_password).unwrap();
+    let res = bootstrap_admin_credentials(
+        &mut custom,
+        Some("newadmin"),
+        Some(env_password.as_str()),
+        None,
+    )
+    .unwrap();
     assert!(res.changed && res.used_env);
     assert_eq!(custom.web_username, "newadmin");
-    assert!(custom.verify_web_password("other"));
-    assert!(!custom.verify_web_password("mon-mot-de-passe"));
+    assert!(custom.verify_web_password(&env_password));
+    assert!(!custom.verify_web_password(&legacy_password));
 
     // Même environnement : aucun changement (pas de réécriture inutile).
-    let res =
-        bootstrap_admin_credentials(&mut custom, Some("newadmin"), Some("other"), None).unwrap();
+    let res = bootstrap_admin_credentials(
+        &mut custom,
+        Some("newadmin"),
+        Some(env_password.as_str()),
+        None,
+    )
+    .unwrap();
     assert!(!res.changed);
     assert!(res.used_env);
 
@@ -285,14 +300,17 @@ fn constant_time_eq_and_empty_password_behaviour() {
     assert!(constant_time_eq("abc", "abc"));
     assert!(!constant_time_eq("abc", "abd"));
     assert!(!constant_time_eq("abc", "ab"));
+    let legacy_password = format!("{}-legacy", test_password());
+    let other_password = format!("{}-other", test_password());
+    let empty_password = &test_password()[..0];
     let mut cfg = Config::default();
     cfg.web_password_hash.clear();
     assert!(!cfg.has_web_password());
-    assert!(!cfg.verify_web_password(""));
-    cfg.web_password = "legacy".into();
+    assert!(!cfg.verify_web_password(empty_password));
+    cfg.web_password = legacy_password.clone();
     assert!(cfg.has_web_password());
-    assert!(cfg.verify_web_password("legacy"));
-    assert!(!cfg.verify_web_password("other"));
+    assert!(cfg.verify_web_password(&legacy_password));
+    assert!(!cfg.verify_web_password(&other_password));
 }
 
 #[test]
