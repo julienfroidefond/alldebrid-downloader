@@ -233,3 +233,8 @@ jobs:
           cd /Users/julienfroidefond/Sites/docker-stack
           docker pull julienfroidefond32/alldebrid-downloader:latest
           BUILDKIT_PROGRESS=plain ./scripts/stack.sh up media-tools
+
+          # Restart Sablier so any lazy container re-enabled by the compose up
+          # is stopped again on the remote machine.
+          echo "Restarting sablier to stop lazy containers..."
+          docker restart sablier
